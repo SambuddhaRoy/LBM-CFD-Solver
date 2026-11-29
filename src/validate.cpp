@@ -312,6 +312,84 @@ Turbulent cylinder3900(gpu::Context& ctx, Precision prec, float D) {
     return r;
 }
 
+// NACA 0012 polar: mean lift and drag against angle of attack, for comparison
+// with experiments and other solvers (benchmark_output/). Not asserted.
+//   WT_RE    Reynolds number on the chord (default 1000)
+//   WT_AOA   angles in degrees, comma separated (default 0, 2, ... 20)
+//   WT_SPAN  periodic span in cells; 1 (default) is an exact 2D section
+//   WT_TCONV settle,average in convective times c/U (default 40,30)
+//   WT_FLOW  auto (default), laminar or les
+//   WT_BOX   tunnel length,height in chords (default 24,20)
+//   WT_WALL  1: law-of-the-wall model at the airfoil (FlowParams::wallModel)
+// Auto is the app's policy (scaleFlow): laminar while the grid resolves the
+// Reynolds number, Smagorinsky LES above it. The default tunnel is 24 c long
+// and 20 c high with the quarter chord 8 c behind the inlet, so even at 20
+// degrees the blockage stays under 2%.
+void airfoilSuite(gpu::Context& ctx, Precision prec, float chord, bool& ok) {
+    (void)ok;
+    auto env = [](const char* k) { const char* v = std::getenv(k); return v ? std::string(v) : std::string(); };
+    const double Re = env("WT_RE").empty() ? 1000.0 : std::atof(env("WT_RE").c_str());
+    std::vector<double> aoa;
+    for (std::string s = env("WT_AOA"); !s.empty();) {
+        const size_t c = s.find(',');
+        aoa.push_back(std::atof(s.substr(0, c).c_str()));
+        s = c == std::string::npos ? "" : s.substr(c + 1);
+    }
+    if (aoa.empty()) for (int a = 0; a <= 20; a += 2) aoa.push_back(a);
+    double tWarm = 40, tAvg = 30;
+    if (!env("WT_TCONV").empty()) std::sscanf(env("WT_TCONV").c_str(), "%lf,%lf", &tWarm, &tAvg);
+
+    double boxL = 24, boxH = 20;
+    if (!env("WT_BOX").empty()) std::sscanf(env("WT_BOX").c_str(), "%lf,%lf", &boxL, &boxH);
+    GridConfig g;
+    g.nx = uint32_t(boxL * chord); g.ny = uint32_t(boxH * chord);
+    g.nz = env("WT_SPAN").empty() ? 1u : uint32_t(std::max(1, std::atoi(env("WT_SPAN").c_str())));
+    g.precision = prec; g.farFieldY = true; g.farFieldZ = false;
+    const std::string flow = env("WT_FLOW");
+    FlowScaling fs = scaleFlow(Re, chord, kU, flow == "les" ? 2 : 0);
+    if (flow == "laminar") {   // exactly this Re, no model (the app's Laminar caps Re instead)
+        fs.tau = float(0.5 + 3.0 * kU * chord / Re); fs.smagorinsky = 0.f; fs.reSimulated = float(Re);
+    }
+    const uint32_t tu = uint32_t(chord / kU);
+    const uint32_t warm = uint32_t(tWarm * tu), window = uint32_t(tAvg * tu);
+    std::printf("\n  NACA 0012 POLAR: Re %.4g (simulated %.4g), chord %.0f cells, %u x %u x %u (%.1fM cells)\n",
+                Re, double(fs.reSimulated), chord, g.nx, g.ny, g.nz, double(g.nx) * g.ny * g.nz / 1e6);
+    std::printf("  tau %.7f, %s, settle %.0f + average %.0f c/U (%u + %u steps)\n",
+                double(fs.tau), fs.smagorinsky > 0 ? "Smagorinsky LES" : "laminar (no model)",
+                tWarm, tAvg, warm, window);
+    std::printf("  POLAR  aoa      C_L      C_D   C_L rms     St   seconds    MLUPS\n");
+
+    Solver s;
+    s.create(ctx, g);
+    Geometry geo;
+    geo.create(ctx);
+    for (const double a : aoa) {
+        const auto start = std::chrono::steady_clock::now();
+        s.flow.tau = fs.tau; s.flow.smagorinsky = fs.smagorinsky; s.flow.uIn = kU;
+        s.flow.wallModel = env("WT_WALL") == "1";
+        Body b;
+        b.shape = Shape::Wing;
+        b.center = {8.f * chord, 0.5f * float(g.ny) + 0.3f, 0.f};
+        b.length = chord;
+        b.pitch = float(a);
+        geo.apply(s, b);
+        ctx.submitNow([&](VkCommandBuffer cmd) { s.reset(cmd); });
+        const ForceHistory h = run(ctx, s, warm, window, 50, warm / 4.f);
+        const double q = 0.5 * kU * kU * chord * g.nz;
+        double cl = 0, rms = 0;
+        for (double l : h.lift) cl += l;
+        cl /= double(h.lift.size());
+        for (double l : h.lift) rms += (l - cl) * (l - cl);
+        rms = std::sqrt(rms / double(h.lift.size()));
+        const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        std::printf("  POLAR %5.1f  %7.4f  %7.4f  %7.4f  %5.3f  %8.1f  %7.0f\n", a, cl / q, h.meanDrag() / q,
+                    rms / q, h.frequency() * chord / kU, sec, double(s.cells()) * double(s.t) / sec / 1e6);
+        std::fflush(stdout);
+    }
+    geo.destroy();
+    s.destroy();
+}
+
 bool within(double v, double lit, double tol) { return lit > 0 && std::abs(v - lit) <= tol * lit; }
 
 void row(const char* label, const Measured& m, bool& ok, double tolCd, double tolSt, double tolLr) {
@@ -992,6 +1070,7 @@ int runValidation(gpu::Context& ctx, Precision prec, const std::string& suite, f
     std::printf("\nCFD validation (%s suite), %s storage\n", suite.c_str(), precisionName(prec));
     if (doLaminar) laminarSuite(ctx, prec, ok);
     if (suite == "stability" || suite == "all") stabilitySuite(ctx, prec, ok);
+    if (suite == "airfoil") airfoilSuite(ctx, prec, diameter > 0 ? diameter : 128.f, ok);
     if (suite == "car") carSuite(ctx, prec, mesh, diameter > 0 ? diameter : 280.f, speed, ok);
     if (doBluff) {
         std::printf("\n  BLUFF BODIES. Measured (published) values; tolerances C_D 8%%, St 6%%, L_r/D 12%%.\n");

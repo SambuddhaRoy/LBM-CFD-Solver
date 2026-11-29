@@ -881,6 +881,12 @@ void App::drawControls(float width, float height) {
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("Bouzidi bounce-back: the wall sits at its true sub-cell position\n"
                               "instead of on the voxel staircase.");
+        ImGui::Checkbox("Wall model", &solver_.flow.wallModel);
+        tag("Wall model");
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Law-of-the-wall slip at the body for high Reynolds numbers, where the\n"
+                              "first cell is far outside the viscous sublayer. Cuts the drag of attached\n"
+                              "flow several-fold; validated on an airfoil in 2D only.");
         ImGui::SliderFloat("Inlet turbulence", &solver_.flow.turbulence, 0.f, 0.1f, "%.3f");
         tag("Inlet turbulence");
     }
@@ -1042,7 +1048,10 @@ void App::drawStats(float x, float width, float height) {
         ImGui::TextColored(warn, "Simulating Re %s: beyond it the\nmolecular viscosity is too small to\n"
                                  "represent; the LES eddy viscosity\ndominates, so results barely change",
                            formatSi(reSimulated_, "").c_str());
-    if (reSimulated_ > 2e4) ImGui::TextColored(warn, "High Re: boundary layers are\nunresolved (no wall model); trust\ntrends and wakes, not absolute C_D");
+    if (reSimulated_ > 2e4)
+        ImGui::TextColored(warn, solver_.flow.wallModel
+            ? "High Re: wall model on; attached\ndrag within ~2-3x, lift good at\nsmall angles (2D airfoil test)"
+            : "High Re: boundary layers are\nunresolved (no wall model); trust\ntrends and wakes, not absolute C_D");
     if (road_) ImGui::TextColored(warn, "Road: gaps under the body thinner\nthan 4 cells (%s) are closed",
                                   formatSi(4.0 * dx_, "m").c_str());
     if (mach_ > 0.3f) ImGui::TextColored(warn, "Mach %.2f: compressibility is not\nmodelled; results are incompressible", mach_);

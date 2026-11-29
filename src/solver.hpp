@@ -35,6 +35,7 @@ struct FlowParams {
     float uIn         = 0.08f;     // inlet speed along +x, lattice units
     bool  bouzidi     = true;      // interpolated walls (else halfway bounce-back)
     bool  ground      = false;     // moving road at y = 0, wall at y = 1/2 (apply geometry after changing)
+    bool  wallModel   = false;     // law-of-the-wall slip at body walls (high Re, see stream.glsl)
 };
 
 struct Stats {
@@ -62,7 +63,7 @@ struct StepPush {
     uint32_t nx, ny, nz, t;
     float    tau0, smag2, turb, bouzidi;
     float    uin[4];
-    uint32_t writeField, faces, pad1, pad2;
+    uint32_t writeField, faces, pad1, wallModel;
 };
 static_assert(sizeof(StepPush) == 64);
 

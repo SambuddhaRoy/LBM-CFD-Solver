@@ -47,7 +47,6 @@ const bool ODD = PARITY != 0u;
 #define ROAD_TAU 0.55
 #endif
 
-layout(std430, set = 0, binding = 3) buffer Field { f16vec4 field[]; };
 #if FORCES
 layout(std430, set = 0, binding = 4) writeonly buffer Partials { vec4 partials[]; };
 shared vec3 sForce[32];
@@ -83,8 +82,9 @@ vec3 inletVelocity(uvec3 p) {
 
 uint planeIndex(uvec3 p, uint half_) { return (half_ * pc.Nz + p.z) * pc.Ny + p.y; }
 
-void writeField(uint n, uvec3 p, float rhom1, vec3 u) {
-    if (pc.writeField != 0u) field[n] = f16vec4(rhom1, u);
+// Cells near the body write every step when the wall model samples them.
+void writeField(uint n, uvec3 p, uint fl, float rhom1, vec3 u) {
+    if (pc.writeField != 0u || (pc.wallModel != 0u && (fl & FLAG_NEAR) != 0u)) field[n] = f16vec4(rhom1, u);
     if (p.x + 2u == pc.Nx) plane[planeIndex(p, pc.t & 1u)] = vec4(u, 0.0);
 }
 
@@ -211,6 +211,8 @@ void cell(uvec3 p, inout vec3 force) {
                              + 2.0*(k.pxy*k.pxy + k.pyz*k.pyz + k.pxz*k.pxz));
         tau = 0.5 * (pc.tau0 + sqrt(pc.tau0*pc.tau0 + 25.45584412 * pc.smag2 * Q / k.rho));
     }
+    // Wall-modelled cell: its log-layer viscosity is what the slip assumes.
+    if (m.tauw > 0.0 && !face) tau = m.tauw;
     // The row above a moving road needs some viscosity: at tau - 1/2 ~ 1e-6
     // any disturbance there grew a hundredfold in 100 steps into a blow-up
     // (stable from tau 0.6 everywhere). Over open road the flow moves with
@@ -240,7 +242,7 @@ void cell(uvec3 p, inout vec3 force) {
     // ── Store, fused per direction pair (bulk and wall copies, as above) ─
     if (solid == 0u) storePairs(b, k, 0u, false, force);
     else             storePairs(b, k, solid, road, force);
-    writeField(b.n, p, k.rhom1, u);
+    writeField(b.n, p, fl, k.rhom1, u);
 }
 
 void main() {

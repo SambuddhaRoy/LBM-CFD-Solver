@@ -486,11 +486,21 @@ int runBenchmark(gpu::Context& ctx, const BenchOptions& o) {
         b.center = {0.3f * float(o.nx), 0.5f * float(o.ny), 0.5f * float(o.nz)};
         b.length = 0.2f * float(std::min(o.ny, o.nz));
         geo.apply(s, b);
-        ctx.submitNow([&](VkCommandBuffer cmd) { s.reset(cmd); s.recordSteps(cmd, 20, false, false); });
+        // Submissions of ~1e9 cell updates (~0.1 s): one long batch on a large
+        // grid trips the OS GPU watchdog and loses the device.
+        const uint32_t chunk = uint32_t(std::max(1.0, 1e9 / double(s.cells())));
+        ctx.submitNow([&](VkCommandBuffer cmd) { s.reset(cmd); });
+        for (uint32_t done = 0; done < 20; done += chunk)
+            ctx.submitNow([&](VkCommandBuffer cmd) { s.recordSteps(cmd, std::min(chunk, 20 - done), false, false); });
         double best = 1e30;
         for (int rep = 0; rep < 3; ++rep) {
-            ctx.submitNow([&](VkCommandBuffer cmd) { s.recordSteps(cmd, o.steps, false, false, 0, true); });
-            best = std::min(best, s.lastBatchMs());
+            double ms = 0;
+            for (uint32_t done = 0; done < o.steps; done += chunk) {
+                const uint32_t n = std::min(chunk, o.steps - done);
+                ctx.submitNow([&](VkCommandBuffer cmd) { s.recordSteps(cmd, n, false, false, 0, true); });
+                ms += s.lastBatchMs();
+            }
+            best = std::min(best, ms);
         }
         const double mlups = double(s.cells()) * o.steps / (best * 1e-3) / 1e6;
         // Per step every cell reads and writes 19 distributions and reads its flag byte.

@@ -33,6 +33,7 @@ const uint FLAG_SOLID  = 1u;    // obstacle cell; never updated
 const uint FLAG_EQ     = 2u;    // fixed equilibrium: inlet and far-field faces
 const uint FLAG_OUTLET = 4u;    // pressure outlet: rho = 1, velocity from x-1
 const uint FLAG_WALL   = 8u;    // fluid cell with at least one solid neighbour
+const uint FLAG_NEAR   = 32u;   // fluid cell within 4.5 cells of the body (wall model input)
 
 const ivec3 C[19] = ivec3[19](
     ivec3( 0, 0, 0),
@@ -57,7 +58,8 @@ layout(push_constant) uniform Params {
     uint  writeField;  // 1 = write the render field this step
     uint  faces;       // bit 0: Y faces far field, bit 1: Z faces (else periodic), bit 2: X periodic,
                        // bit 3: moving ground at y = 0
-    uint  pad1, pad2;
+    uint  pad1;
+    uint  wallModel;   // 1 = law-of-the-wall slip at body walls (see stream.glsl)
 } pc;
 
 // ─── DDF storage ────────────────────────────────────────────────────────────
