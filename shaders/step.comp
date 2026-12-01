@@ -82,10 +82,42 @@ vec3 inletVelocity(uvec3 p) {
 
 uint planeIndex(uvec3 p, uint half_) { return (half_ * pc.Nz + p.z) * pc.Ny + p.y; }
 
-// Cells near the body write every step when the wall model samples them.
+// Cells near the body write every step when the wall model samples them,
+// and every cell does under WALE, which differences its neighbours.
 void writeField(uint n, uvec3 p, uint fl, float rhom1, vec3 u) {
-    if (pc.writeField != 0u || (pc.wallModel != 0u && (fl & FLAG_NEAR) != 0u)) field[n] = f16vec4(rhom1, u);
+    if (pc.writeField != 0u || pc.sgs != 0u || (pc.wallModel != 0u && (fl & FLAG_NEAR) != 0u))
+        field[n] = f16vec4(rhom1, u);
     if (p.x + 2u == pc.Nx) plane[planeIndex(p, pc.t & 1u)] = vec4(u, 0.0);
+}
+
+// Velocity gradient, g_ij = du_i/dx_j = G[j][i], by central differences of
+// the field; solid neighbours count as at rest. The neighbours may already
+// hold this step's value (same dispatch), as for the wall model, so runs that
+// use it are reproducible only to that one-step lag.
+mat3 velocityGradient(const Nbr b) {
+    vec3 d[3];
+    [[unroll]] for (uint a = 0u; a < 3u; ++a) {
+        const uint ip = nb(b, 2u*a + 1u), im = nb(b, 2u*a + 2u);
+        const vec3 up = isSolid(ip) ? vec3(0.0) : vec3(field[ip].yzw);
+        const vec3 um = isSolid(im) ? vec3(0.0) : vec3(field[im].yzw);
+        d[a] = 0.5 * (up - um);
+    }
+    return mat3(d[0], d[1], d[2]);
+}
+
+// WALE (Nicoud & Ducros 1999) eddy viscosity over (C_w dx)^2. It vanishes in
+// pure shear, so a laminar separated shear layer keeps its molecular
+// viscosity until it actually becomes turbulent; Smagorinsky, acting on any
+// strain, lowers the shear layer's Reynolds number by a third at Re 3900.
+float waleNu(mat3 g) {
+    const mat3 g2 = g * g;
+    const float tr = (g2[0][0] + g2[1][1] + g2[2][2]) / 3.0;
+    mat3 sd = 0.5 * (g2 + transpose(g2));
+    sd[0][0] -= tr; sd[1][1] -= tr; sd[2][2] -= tr;
+    const mat3 s = 0.5 * (g + transpose(g));
+    float dd = 0.0, ss = 0.0;
+    [[unroll]] for (uint i = 0u; i < 3u; ++i) { dd += dot(sd[i], sd[i]); ss += dot(s[i], s[i]); }
+    return dd * sqrt(dd) / (ss * ss * sqrt(ss) + dd * sqrt(sqrt(dd)) + 1e-36);
 }
 
 // Everything the post-collision population of any direction depends on.
@@ -206,7 +238,14 @@ void cell(uvec3 p, inout vec3 force) {
     // tau = tau0 + 3 nu_t closes to tau = (tau0 + sqrt(tau0^2 + 18 sqrt2 C^2 Q / rho)) / 2,
     // Q = sqrt(P:P).
     float tau = pc.tau0;
-    if (pc.smag2 > 0.0) {
+    if (pc.sgs != 0u && pc.smag2 > 0.0 && !face && float(sdf[b.n]) >= 4.5) {
+        // WALE with C_w^2 = 10.6 C_s^2, the constant that matches
+        // Smagorinsky's dissipation in isotropic turbulence (C_s 0.12 -> C_w 0.39).
+        // Not within 4.5 cells of a body: WALE vanishes at the wall, and the
+        // under-resolved wall layer then diverges as with no model at all
+        // (cylinder Re 3900, D = 40); Smagorinsky keeps it there.
+        tau += 3.0 * 10.6 * pc.smag2 * waleNu(velocityGradient(b));
+    } else if (pc.smag2 > 0.0) {
         const float Q = sqrt(k.pxx*k.pxx + k.pyy*k.pyy + k.pzz*k.pzz
                              + 2.0*(k.pxy*k.pxy + k.pyz*k.pyz + k.pxz*k.pxz));
         tau = 0.5 * (pc.tau0 + sqrt(pc.tau0*pc.tau0 + 25.45584412 * pc.smag2 * Q / k.rho));

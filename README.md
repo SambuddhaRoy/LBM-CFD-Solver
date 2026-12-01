@@ -300,29 +300,32 @@ the fair comparison, and agrees to 1-4%.
 
 ### 3. Against real-world measurements (`--validate`, `--validate turbulent`)
 
-Laminar and transitional bluff bodies, 40 cells across, FP16C storage:
+Laminar and transitional bluff bodies, 40 cells across, FP16C storage, in
+tunnels twice the default width (`WT_BLUFF_BOX=2 --validate bluff`, ~30 min):
 
 ```
-  CYLINDER (2D), 1600 x 800, blockage 5%
+  CYLINDER (2D), 3200 x 1600, blockage 2.5%
   Re      C_D (published)       St (measured)      L_r/D (measured)
-  20      2.141 (2.050)  +4.5%       --             0.94 (0.93)
-  40      1.630 (1.520)  +7.2%       --             2.29 (2.13)
-  100     1.396 (1.330)  +5.0%  0.171 (0.164)           --
-  150     1.377 (1.320)  +4.3%  0.189 (0.183)           --
+  20      2.010 (2.050)  -2.0%       --             0.92 (0.93)
+  40      1.540 (1.520)  +1.3%       --             2.31 (2.13)
+  100     1.356 (1.330)  +1.9%  0.167 (0.164)           --
+  150     1.343 (1.320)  +1.7%  0.186 (0.183)           --
 
-  SPHERE (3D), 480 x 240 x 240, blockage 2.2%
+  SPHERE (3D), 480 x 480 x 480, blockage 0.55%
   Re      C_D (measured drag curve)
-  10      4.545 (4.258)  +6.7%
-  100     1.141 (1.087)  +4.9%     L_r/D 0.86 (0.88, Johnson & Patel)
-  300     0.683 (0.653)  +4.7%
+  10      4.420 (4.258)  +3.8%
+  100     1.123 (1.087)  +3.3%     L_r/D 0.87 (0.88, Johnson & Patel)
+  300     0.674 (0.653)  +3.2%
 ```
 
 Measured: Coutanceau & Bouard 1977 (wake length), Williamson 1996
 (Strouhal), Clift, Grace & Weber 1978 (sphere drag curve fitted to
 experiments). Cylinder drag references are simulations (Dennis & Chang
-1970, Park, Kwon & Choi 1998). Wake geometry and shedding frequency land
-within 1-7%; drag runs 4-7% high, the combined effect of 5% blockage and 40
-cells per diameter.
+1970, Park, Kwon & Choi 1998). Shedding frequency lands within 2% and wake
+length within 1%, except the Re 40 cylinder's wake (8% long). In the default
+half-width tunnels (`--validate`) drag runs 4-7% high; doubling the width
+takes it to within 2% (cylinder) and 3-4% (sphere), so most of that excess
+is the tunnel.
 
 Turbulent: cylinder at Re = 3900, 3D LES with a periodic span of pi D,
 against wind-tunnel measurements (Norberg; Parnaudeau et al. 2008, PIV):
@@ -338,11 +341,11 @@ Drag, shedding frequency and base pressure match the wind-tunnel data
 within a few percent at every resolution; at D = 56 the Strouhal number
 equals Norberg's 0.215. The recirculation length does not: it settles at
 1.9-2.0 D against 1.51 measured, and does not shorten from D = 40 to 56, so
-it is a model limit rather than a resolution limit. Plain Smagorinsky is
-too dissipative where the separated shear layers turn turbulent, which
-delays their roll-up and stretches the bubble (lowering the constant from
-0.12 to 0.06 shortened it slightly). A wall-adapting subgrid model (WALE,
-Vreman) is the known fix. The recirculation length is printed but not
+it is not a resolution limit. Nor is it the wake's subgrid viscosity:
+lowering the Smagorinsky constant from 0.12 to 0.06 shortened it only
+slightly, and WALE beyond 4.5 cells from the body (`WT_SGS=wale`) made it
+longer (D = 40: C_D 0.991, St 0.207, Cpb -0.825, L_r/D 2.04). WALE right
+to the wall diverges, like no model. The cause is still open. The recirculation length is printed but not
 asserted; the other three are. The D = 56 case takes an hour on an
 RTX 5070 Ti; D = 40 takes 16 minutes.
 

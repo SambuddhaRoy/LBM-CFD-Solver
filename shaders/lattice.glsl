@@ -60,6 +60,7 @@ layout(push_constant) uniform Params {
                        // bit 3: moving ground at y = 0
     uint  pad1;
     uint  wallModel;   // 1 = law-of-the-wall slip at body walls (see stream.glsl)
+    uint  sgs;         // subgrid model when smag2 > 0: 0 Smagorinsky, 1 WALE
 } pc;
 
 // ─── DDF storage ────────────────────────────────────────────────────────────

@@ -36,6 +36,7 @@ struct FlowParams {
     bool  bouzidi     = true;      // interpolated walls (else halfway bounce-back)
     bool  ground      = false;     // moving road at y = 0, wall at y = 1/2 (apply geometry after changing)
     bool  wallModel   = false;     // law-of-the-wall slip at body walls (high Re, see stream.glsl)
+    bool  wale        = false;     // WALE instead of Smagorinsky (same constant scaled; see step.comp)
 };
 
 struct Stats {
@@ -64,8 +65,9 @@ struct StepPush {
     float    tau0, smag2, turb, bouzidi;
     float    uin[4];
     uint32_t writeField, faces, pad1, wallModel;
+    uint32_t sgs;
 };
-static_assert(sizeof(StepPush) == 64);
+static_assert(sizeof(StepPush) == 68);
 
 class Solver {
 public:

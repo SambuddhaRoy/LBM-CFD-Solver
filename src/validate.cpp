@@ -37,6 +37,13 @@ namespace {
 
 constexpr float kU = 0.06f;                  // inlet speed, lattice units (Mach 0.10)
 
+// WT_BLUFF_BOX: factor on the bluff-body tunnels' cross-section (the 2D
+// cylinder's length too), to measure how much of the drag is the box.
+uint32_t boxScale() {
+    const char* v = std::getenv("WT_BLUFF_BOX");
+    return v ? uint32_t(std::max(1, std::atoi(v))) : 1u;
+}
+
 struct Measured {
     double cd = 0, cdLit = 0;
     double st = 0, stLit = 0;                // 0 = steady case
@@ -130,7 +137,8 @@ Measured cylinder(gpu::Context& ctx, Precision prec, double Re, double cdLit, do
     const auto start = std::chrono::steady_clock::now();
     const float D = 40.f;
     GridConfig g;
-    g.nx = 1600; g.ny = 800; g.nz = 1;
+    const uint32_t k = boxScale();
+    g.nx = 1600 * k; g.ny = 800 * k; g.nz = 1;
     g.precision = prec; g.farFieldY = true; g.farFieldZ = false;
     Solver s;
     s.create(ctx, g);
@@ -141,7 +149,7 @@ Measured cylinder(gpu::Context& ctx, Precision prec, double Re, double cdLit, do
     geo.create(ctx);
     Body b;
     b.shape = Shape::Cylinder;
-    b.center = {400.f, 400.3f, 0.f};          // 10 D upstream, 30 D downstream
+    b.center = {400.f * k, 400.f * k + 0.3f, 0.f};   // 10 D upstream, 30 D downstream (k = 1)
     b.length = D;
     geo.apply(s, b);
     ctx.submitNow([&](VkCommandBuffer cmd) { s.reset(cmd); });
@@ -160,7 +168,7 @@ Measured cylinder(gpu::Context& ctx, Precision prec, double Re, double cdLit, do
     if (lrLit > 0) {
         std::vector<float> rhoU;
         s.probe(rhoU);
-        m.lr = recirculation(rhoU, g, b.center.x + 0.5 * D, 400, 0, D);
+        m.lr = recirculation(rhoU, g, b.center.x + 0.5 * D, 400 * k, 0, D);
         m.lrLit = lrLit;
     }
     geo.destroy();
@@ -182,7 +190,8 @@ Measured sphere(gpu::Context& ctx, Precision prec, double Re) {
     const auto start = std::chrono::steady_clock::now();
     const float D = 40.f;
     GridConfig g;
-    g.nx = 480; g.ny = 240; g.nz = 240;       // blockage 2.2%
+    const uint32_t k = boxScale();
+    g.nx = 480; g.ny = 240 * k; g.nz = 240 * k;   // blockage 2.2% / k^2
     g.precision = prec;
     Solver s;
     s.create(ctx, g);
@@ -193,7 +202,7 @@ Measured sphere(gpu::Context& ctx, Precision prec, double Re) {
     geo.create(ctx);
     Body b;
     b.shape = Shape::Sphere;
-    b.center = {140.f, 120.3f, 120.3f};
+    b.center = {140.f, 120.f * k + 0.3f, 120.f * k + 0.3f};
     b.length = D;
     geo.apply(s, b);
     ctx.submitNow([&](VkCommandBuffer cmd) { s.reset(cmd); });
@@ -207,7 +216,7 @@ Measured sphere(gpu::Context& ctx, Precision prec, double Re) {
     if (std::abs(Re - 100) < 1) {
         std::vector<float> rhoU;
         s.probe(rhoU);
-        m.lr = recirculation(rhoU, g, b.center.x + 0.5 * D, 120, 120, D);
+        m.lr = recirculation(rhoU, g, b.center.x + 0.5 * D, 120 * k, 120 * k, D);
         m.lrLit = 0.88;                       // Johnson & Patel (1999), Re = 100
     }
     geo.destroy();
@@ -236,6 +245,7 @@ Turbulent cylinder3900(gpu::Context& ctx, Precision prec, float D) {
     // model at all this case diverges: the regularized collision alone does
     // not damp the unresolved scales enough).
     s.flow.smagorinsky = 0.12f;
+    s.flow.wale = std::getenv("WT_SGS") && std::string(std::getenv("WT_SGS")) == "wale";
     s.flow.uIn = kU;
     Geometry geo;
     geo.create(ctx);
@@ -321,6 +331,7 @@ Turbulent cylinder3900(gpu::Context& ctx, Precision prec, float D) {
 //   WT_FLOW  auto (default), laminar or les
 //   WT_BOX   tunnel length,height in chords (default 24,20)
 //   WT_WALL  1: law-of-the-wall model at the airfoil (FlowParams::wallModel)
+//   WT_SGS   wale: WALE instead of Smagorinsky (also for --validate turbulent)
 // Auto is the app's policy (scaleFlow): laminar while the grid resolves the
 // Reynolds number, Smagorinsky LES above it. The default tunnel is 24 c long
 // and 20 c high with the quarter chord 8 c behind the inlet, so even at 20
@@ -367,6 +378,7 @@ void airfoilSuite(gpu::Context& ctx, Precision prec, float chord, bool& ok) {
         const auto start = std::chrono::steady_clock::now();
         s.flow.tau = fs.tau; s.flow.smagorinsky = fs.smagorinsky; s.flow.uIn = kU;
         s.flow.wallModel = env("WT_WALL") == "1";
+        s.flow.wale = env("WT_SGS") == "wale";
         Body b;
         b.shape = Shape::Wing;
         b.center = {8.f * chord, 0.5f * float(g.ny) + 0.3f, 0.f};
@@ -1064,7 +1076,7 @@ void carSuite(gpu::Context& ctx, Precision prec, const std::string& mesh, float 
 int runValidation(gpu::Context& ctx, Precision prec, const std::string& suite, float diameter,
                   const std::string& mesh, float speed) {
     const bool doLaminar   = suite == "standard" || suite == "laminar" || suite == "all";
-    const bool doBluff     = suite == "standard" || suite == "all";
+    const bool doBluff     = suite == "standard" || suite == "bluff" || suite == "all";
     const bool doTurbulent = suite == "turbulent" || suite == "all";
     bool ok = true;
     std::printf("\nCFD validation (%s suite), %s storage\n", suite.c_str(), precisionName(prec));
@@ -1077,7 +1089,8 @@ int runValidation(gpu::Context& ctx, Precision prec, const std::string& suite, f
         std::printf("  Experiments: Coutanceau & Bouard 1977 (wake length), Williamson 1996 (Strouhal),\n");
         std::printf("  Clift, Grace & Weber 1978 (sphere drag curve). Simulation references: Dennis &\n");
         std::printf("  Chang 1970, Park, Kwon & Choi 1998 (cylinder drag), Johnson & Patel 1999 (sphere wake).\n\n");
-        std::printf("  CYLINDER, D = 40 cells, 1600 x 800, blockage 5%%\n");
+        const uint32_t k = boxScale();
+        std::printf("  CYLINDER, D = 40 cells, %u x %u, blockage %.1f%%\n", 1600 * k, 800 * k, 5.0 / k);
         std::printf("  Re             C_D                      St              L_r / D        time\n");
         struct Case { double re, cd, lr, st; };
         const Case cyl[] = {
@@ -1090,13 +1103,13 @@ int runValidation(gpu::Context& ctx, Precision prec, const std::string& suite, f
             char label[16]; std::snprintf(label, sizeof label, "%.0f", c.re);
             row(label, cylinder(ctx, prec, c.re, c.cd, c.lr, c.st), ok, 0.08, 0.06, 0.12);
         }
-        std::printf("\n  SPHERE, D = 40 cells, 480 x 240 x 240, blockage 2.2%%\n");
+        std::printf("\n  SPHERE, D = 40 cells, 480 x %u x %u, blockage %.2f%%\n", 240 * k, 240 * k, 2.18 / (k * k));
         for (const double re : {10.0, 100.0, 300.0}) {
             char label[16]; std::snprintf(label, sizeof label, "%.0f", re);
             row(label, sphere(ctx, prec, re), ok, 0.08, 0.06, 0.12);
         }
         std::printf("\n  STORAGE PRECISION, cylinder Re = 100\n");
-        for (const Precision p : {Precision::FP32, Precision::FP16S, Precision::FP16C})
+        if (suite != "bluff") for (const Precision p : {Precision::FP32, Precision::FP16S, Precision::FP16C})
             row(precisionName(p), cylinder(ctx, p, 100, 1.33, 0, 0.164), ok, 0.08, 0.06, 0.12);
     }
     if (doTurbulent) {
@@ -1109,9 +1122,9 @@ int runValidation(gpu::Context& ctx, Precision prec, const std::string& suite, f
         // The recirculation length is reported, not asserted. It hinges on
         // where the separated shear layers turn turbulent (published
         // simulations scatter from 1.0 to 1.7 D). Here it sits at 1.92-1.95 D
-        // for D = 40 and 56 alike, so it is not a resolution limit: plain
-        // Smagorinsky is too dissipative in transitional shear layers, which
-        // delays their roll-up and stretches the bubble. See README.
+        // for D = 40 and 56 alike, so it is not a resolution limit, and WALE
+        // in the wake (WT_SGS=wale) lengthens it to 2.04: not the wake's
+        // subgrid viscosity either. Cause open; see README.
         const double lr = t.m.lr;
         t.m.lrLit = 0;
         row("3900", t.m, ok, 0.10, 0.08, 0.15);
