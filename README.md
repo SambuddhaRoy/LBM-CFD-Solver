@@ -63,12 +63,17 @@ more physical time; see Accuracy.
 Bandwidth counts what each cell must move per step: its 19 distributions read
 and written once, plus a flag byte (153 B in FP32, 77 B in FP16).
 
-For reference, FluidX3D, the fastest open single-GPU LBM code, publishes
-10,304 MLUPS (FP16C) for the RTX 5080. Scaled by memory bandwidth to the
-5070 Ti that is about 9,600. That comparison is an estimate (FluidX3D was not
-run on this machine), and FluidX3D's default collision is plain BGK, while
-this solver runs a recursive-regularized collision with LES in the same
-budget.
+FluidX3D (commit f2c180d) run on the same 5070 Ti, interleaved with this
+solver in one session at 256³ (`benchmarks/fluidx3d_bench.sh`):
+
+| Storage | this solver | FluidX3D |
+|---|---|---|
+| FP32  | 4,798–4,831 | 4,649–4,690 |
+| FP16S | 9,463–9,531 | 9,178–9,266 |
+| FP16C | 8,788–8,819 | 9,385–9,386 |
+
+FluidX3D's benchmark is an empty box with BGK collision; this solver's has a
+sphere and runs the recursive-regularized collision.
 
 **Memory:** 49 bytes per cell in FP16 (87 in FP32), so the largest preset,
 1024 x 512 x 512 = 268M cells, needs 12.2 GiB.

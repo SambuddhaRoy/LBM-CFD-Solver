@@ -2,7 +2,9 @@
 """Paper figures for the OpenFOAM benchmark (Section 9) from results.csv
 (collect.py output, several runs concatenated) and the NASA reference data.
 
-Usage: figures.py results.csv LADSON.dat CFL3D_SST.dat OUTDIR
+Usage: figures.py results.csv LADSON.dat CFL3D_SST.dat OUTDIR [XFOIL_DIR]
+
+XFOIL_DIR holds the polars written by xfoil_polars.sh (polar_0.05.txt is used).
 """
 import csv, os, sys
 from collections import defaultdict
@@ -40,7 +42,23 @@ def ladson(path, zone="180 grit"):
     return rows
 
 
-def main(results, ladson_path, cfl3d_path, out):
+def xfoil(path):
+    """Rows (alpha, CL, CD) of an XFOIL polar file, or [] if it is missing."""
+    if not path or not os.path.exists(path): return []
+    rows = []
+    for line in open(path):
+        v = line.split()
+        if len(v) == 7:
+            try: rows.append(tuple(map(float, v[:3])))
+            except ValueError: pass
+    return rows
+
+
+# ANSYS Fluent, Kurtulus (2022) Table 1, medium mesh, Re 1000, alpha 10 deg.
+FLUENT_RE1000 = (10.0, 0.418, 0.165)
+
+
+def main(results, ladson_path, cfl3d_path, out, xfoil_dir=None):
     os.makedirs(out, exist_ok=True)
     runs = load(results)
 
@@ -56,6 +74,10 @@ def main(results, ladson_path, cfl3d_path, out):
             r = runs[case]
             ls = "--" if case == "re1000_c128_t40.txt" and "re1000_c256_t40.txt" in runs else "-"
             ax.plot([p["aoa"] for p in r], [p[key] for p in r], color=color, marker=marker, ls=ls, label=label)
+        # No XFOIL here: at Re 1000 its answer depends on the starting angle (paper, Section 9.2).
+        k = 1 if key == "cl" else 2
+        ax.plot([FLUENT_RE1000[0]], [FLUENT_RE1000[k]], ls="none", marker="D", mfc="white", mec=REF, ms=5,
+                label="ANSYS Fluent (Kurtulus 2022)")
         ax.set_xlabel(r"angle of attack $\alpha$ [deg]"); ax.set_ylabel(yl)
     axs[0].legend(loc="upper center", bbox_to_anchor=(1.1, -0.2), ncol=3)
     fig.savefig(f"{out}/polar_re1000.pdf"); plt.close(fig)
@@ -69,6 +91,10 @@ def main(results, ladson_path, cfl3d_path, out):
                 mec=REF, mew=1.0, ms=5, label="Ladson (1988), experiment")
         ax.plot([r[0] for r in cfl], [r[k] for r in cfl], ls="none", marker="x", color=REF, ms=5,
                 label=r"CFL3D SST, 897$\times$257 (NASA TMR)")
+        xf = xfoil(xfoil_dir and f"{xfoil_dir}/polar_0.05.txt")
+        if xf:
+            ax.plot([r[0] for r in xf], [r[k] for r in xf], ls=":", color=REF, lw=1.0,
+                    label="XFOIL, transition at 5% chord")
         for case, label, color, marker in (("sst_449", "OpenFOAM, k-$\\omega$ SST", OF, "^"),
                                            ("re6e6_wm_2d_c256.txt", "LBM, LES + wall model, 2D, 256 cells/chord", WM, "D"),
                                            ("re6e6_3d_c128.txt", "LBM, LES, 3D, 128 cells/chord", LBM, "s"),
@@ -107,4 +133,4 @@ def main(results, ladson_path, cfl3d_path, out):
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:5])
+    main(*sys.argv[1:6])
