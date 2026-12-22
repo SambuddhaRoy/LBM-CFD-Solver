@@ -192,7 +192,7 @@ int printMeshInfo(const std::string& path) {
     std::vector<Triangle> tris;
     std::string err;
     MeshReport r;
-    loadMesh(path, tris, err, &r);
+    if (!loadMesh(path, tris, err, &r)) { std::printf("load failed: %s\n", err.c_str()); return 1; }
     std::printf("%zu triangles, %zu edges: %zu open (one triangle), %zu shared by more than two\n",
                 tris.size(), r.edges, r.openEdges, r.nonManifoldEdges);
     std::printf("%s\n", r.watertight() ? "watertight: exact inside/outside by ray parity"

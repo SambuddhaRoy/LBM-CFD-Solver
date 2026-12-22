@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <initializer_list>
 #include <string>
 
 namespace {
@@ -23,7 +24,7 @@ void usage() {
         "  --bench                 throughput benchmark (MLUPS)\n"
         "  --validate [SUITE]      CFD validation against exact solutions and experiments:\n"
         "                          standard (default: laminar exact solutions + bluff\n"
-        "                          bodies, ~15 min), laminar, turbulent (cylinder Re 3900,\n"
+        "                          bodies, ~15 min), laminar, bluff, turbulent (cylinder Re 3900,\n"
         "                          3D LES, ~15 min at D = 40), stability (default tunnel,\n"
         "                          every body, flow model and speed stays bounded, ~5 min),\n"
         "                          car (--mesh FILE: a car on a moving road at 180, 252,\n"
@@ -59,6 +60,17 @@ void usage() {
         "  --zoom X                magnification relative to the fitted view\n");
 }
 
+// Index of `s` in `names`; an unknown value is an error, not a silent default.
+int choice(const std::string& option, const std::string& s, std::initializer_list<const char*> names) {
+    int k = 0;
+    for (const char* n : names) { if (s == n) return k; ++k; }
+    std::fprintf(stderr, "%s: unknown value '%s' (", option.c_str(), s.c_str());
+    k = 0;
+    for (const char* n : names) std::fprintf(stderr, "%s%s", k++ ? ", " : "", n);
+    std::fprintf(stderr, ")\n");
+    std::exit(2);
+}
+
 bool parsePrecision(const std::string& s, std::vector<wt::Precision>& out) {
     if (s == "fp32")  { out = {wt::Precision::FP32};  return true; }
     if (s == "fp16s") { out = {wt::Precision::FP16S}; return true; }
@@ -70,6 +82,7 @@ bool parsePrecision(const std::string& s, std::vector<wt::Precision>& out) {
 } // namespace
 
 int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);  // the suites run for minutes: show progress through a pipe or file too
     std::string mode;
     wt::BenchOptions bench;
     std::vector<wt::Precision> precs;
@@ -102,27 +115,23 @@ int main(int argc, char** argv) {
         else if (a == "--road")                   setup.road = true;
         else if (a == "--ui-test" && i + 1 < argc) setup.uiTestDir = argv[++i];
         else if (a == "--speed" && i + 1 < argc)  { setup.speed = float(std::atof(argv[++i])); speedGiven = true; }
-        else if (a == "--flow" && i + 1 < argc) {
-            const std::string s = argv[++i];
-            setup.flowModel = s == "laminar" ? 1 : s == "les" ? 2 : 0;
-        }
+        else if (a == "--flow" && i + 1 < argc)   setup.flowModel = choice(a, argv[++i], {"auto", "laminar", "les"});
         else if (a == "--diameter" && i + 1 < argc) diameter = float(std::atof(argv[++i]));
         else if (a == "--pitch" && i + 1 < argc)  setup.pitch = float(std::atof(argv[++i]));
         else if (a == "--zoom" && i + 1 < argc)   setup.zoom = std::max(1e-3f, float(std::atof(argv[++i])));
-        else if (a == "--view" && i + 1 < argc)   setup.view3d = std::string(argv[++i]) == "3d" ? 1 : 0;
-        else if (a == "--shape" && i + 1 < argc) {
-            const std::string s = argv[++i];
-            const char* names[] = {"sphere", "cube", "cylinder", "wing"};
-            for (int k = 0; k < 4; ++k) if (s == names[k]) setup.shape = wt::Shape(k);
-        }
-        else if (a == "--field" && i + 1 < argc) {
-            const std::string s = argv[++i];
-            const char* names[] = {"speed", "pressure", "vorticity", "q"};
-            for (int k = 0; k < 4; ++k) if (s == names[k]) setup.field = wt::Field(k);
-        }
+        else if (a == "--view" && i + 1 < argc)   setup.view3d = choice(a, argv[++i], {"2d", "3d"});
+        else if (a == "--shape" && i + 1 < argc)
+            setup.shape = wt::Shape(choice(a, argv[++i], {"sphere", "cube", "cylinder", "wing"}));
+        else if (a == "--field" && i + 1 < argc)
+            setup.field = wt::Field(choice(a, argv[++i], {"speed", "pressure", "vorticity", "q"}));
         else if (a == "--precision" && i + 1 < argc) {
             if (!parsePrecision(argv[++i], precs)) { usage(); return 2; }
         } else { usage(); return a == "--help" ? 0 : 2; }
+    }
+
+    if (bench.nx == 0 || bench.ny == 0 || bench.nz == 0 || bench.steps == 0) {
+        std::fprintf(stderr, "--grid and --steps need positive integers\n");
+        return 2;
     }
 
     try {

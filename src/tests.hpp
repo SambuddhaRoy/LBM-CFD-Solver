@@ -18,8 +18,8 @@ struct BenchOptions {
 
 int runSelfTest(gpu::Context& ctx);
 int runBenchmark(gpu::Context& ctx, const BenchOptions& o);
-// suite: "standard" (laminar exact solutions + bluff bodies), "laminar",
-// "turbulent" (long LES runs), or "all".
+// suite: standard, laminar, bluff, turbulent, stability, airfoil, car or all
+// (see validate.cpp). Returns 0 on pass, 1 on fail, 2 for an unknown suite.
 // diameter: cells across the cylinder in the turbulent case (default 40),
 // along the car in the car case (default 280). mesh/speed: the car case's
 // model and wind speed in m/s (0: 50, 70 and 90 m/s).

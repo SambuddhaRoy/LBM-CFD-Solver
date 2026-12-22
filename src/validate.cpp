@@ -1,17 +1,19 @@
 // ============================================================================
-// validate.cpp — CFD validation against published bluff-body results.
+// validate.cpp — the --validate suites (see runValidation at the end).
 //
-//   Cylinder (2D)  Re 20, 40, 100, 150: drag coefficient, recirculation
-//                  length, Strouhal number of vortex shedding
-//   Sphere (3D)    Re 100: drag against the Schiller-Naumann correlation,
-//                  wake length
-//   Precision      the Re = 100 cylinder in FP32, FP16S and FP16C side by
-//                  side: 16-bit storage must not move the answer
+//   laminar    flows with exact solutions: shear wave, Stokes' first problem,
+//              Poiseuille channel, flat-plate boundary layer
+//   bluff      cylinder (2D) Re 20-150 and sphere (3D) Re 10-300: drag, wake
+//              length and Strouhal number against published values
+//   standard   laminar + bluff + the Re 100 cylinder in all storage formats
+//   turbulent  cylinder at Re 3900, 3D LES
+//   stability  the app's default tunnel over its range of speeds
+//   airfoil    NACA 0012 polar (reported, not asserted)
+//   car        a model on a moving road (forces reported, not asserted)
 //
-// The 2D cases run on a single cell in z with periodic z, which is an exact
-// two-dimensional flow, so the domain can be large enough (5% blockage) that
-// no blockage correction is applied: every coefficient reported here is raw.
-// LES is off, these are laminar flows.
+// 2D cases run on a single cell in z with periodic z, which is an exact
+// two-dimensional flow. No blockage correction is applied anywhere: every
+// coefficient reported here is raw.
 // ============================================================================
 
 #include "fluid.hpp"
@@ -1078,6 +1080,13 @@ int runValidation(gpu::Context& ctx, Precision prec, const std::string& suite, f
     const bool doLaminar   = suite == "standard" || suite == "laminar" || suite == "all";
     const bool doBluff     = suite == "standard" || suite == "bluff" || suite == "all";
     const bool doTurbulent = suite == "turbulent" || suite == "all";
+    // An unknown name would otherwise run nothing and report success.
+    const char* known[] = {"standard", "laminar", "bluff", "turbulent", "stability", "airfoil", "car", "all"};
+    if (std::none_of(std::begin(known), std::end(known), [&](const char* k) { return suite == k; })) {
+        std::fprintf(stderr, "unknown validation suite '%s' (standard, laminar, bluff, turbulent, stability, "
+                             "airfoil, car, all)\n", suite.c_str());
+        return 2;
+    }
     bool ok = true;
     std::printf("\nCFD validation (%s suite), %s storage\n", suite.c_str(), precisionName(prec));
     if (doLaminar) laminarSuite(ctx, prec, ok);
@@ -1108,7 +1117,7 @@ int runValidation(gpu::Context& ctx, Precision prec, const std::string& suite, f
             char label[16]; std::snprintf(label, sizeof label, "%.0f", re);
             row(label, sphere(ctx, prec, re), ok, 0.08, 0.06, 0.12);
         }
-        std::printf("\n  STORAGE PRECISION, cylinder Re = 100\n");
+        if (suite != "bluff") std::printf("\n  STORAGE PRECISION, cylinder Re = 100\n");
         if (suite != "bluff") for (const Precision p : {Precision::FP32, Precision::FP16S, Precision::FP16C})
             row(precisionName(p), cylinder(ctx, p, 100, 1.33, 0, 0.164), ok, 0.08, 0.06, 0.12);
     }
@@ -1124,14 +1133,14 @@ int runValidation(gpu::Context& ctx, Precision prec, const std::string& suite, f
         // simulations scatter from 1.0 to 1.7 D). Here it sits at 1.92-1.95 D
         // for D = 40 and 56 alike, so it is not a resolution limit, and WALE
         // in the wake (WT_SGS=wale) lengthens it to 2.04: not the wake's
-        // subgrid viscosity either. Cause open; see README.
+        // subgrid viscosity either. Cause open; see docs/validation.md.
         const double lr = t.m.lr;
         t.m.lrLit = 0;
         row("3900", t.m, ok, 0.10, 0.08, 0.15);
         const bool cpbOk = std::abs(t.cpb / t.cpbLit - 1) < 0.10;
         ok = ok && cpbOk;
         std::printf("  base pressure Cpb %.3f (measured %.2f)  %s\n", t.cpb, t.cpbLit, cpbOk ? "PASS" : "FAIL");
-        std::printf("  recirculation length L_r/D %.2f (measured 1.51; not asserted, model-limited: see README)\n", lr);
+        std::printf("  recirculation length L_r/D %.2f (measured 1.51; not asserted, see docs/validation.md)\n", lr);
     }
     std::printf("\n%s\n", ok ? "VALIDATION PASSED" : "VALIDATION FAILED");
     return ok ? 0 : 1;
