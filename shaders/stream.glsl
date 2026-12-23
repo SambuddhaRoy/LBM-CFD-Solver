@@ -34,6 +34,13 @@ uint wallLinks(const Nbr b) {
     return solid;
 }
 
+// Net mass the body's wall links add to the flow (sum of returned minus sent
+// populations) and the sum of their lattice weights; step.comp reduces both,
+// and the solver turns them into wallLeak, the correction per unit weight that
+// cancels the net flux (see the wall model below).
+float exNet = 0.0, exWeight = 0.0;
+float wallLeak = 0.0;
+
 // Raw moments of the shifted populations: everything the collision needs.
 struct Moments {
     float rhom1;                                  // sum f~ = rho - 1
@@ -60,8 +67,8 @@ void addPop(inout Moments m, uint q, float f) {
 //      (the render field, which cells near the body write every step,
 //      filtered [1 2 1] per axis) and finds the friction velocity u_tau
 //      there from Spalding's law of the wall;
-//   2. takes the law-of-the-wall velocity u_c at its own distance y, and the
-//      log-layer eddy viscosity nu_eff = nu0 + kappa u_tau y D^2 (van Driest
+//   2. takes the law-of-the-wall velocity u_c at the reference distance
+//      y = WM_REF, and the log-layer eddy viscosity nu_eff = nu0 + kappa u_tau y D^2 (van Driest
 //      damping D), floored at tau = 0.52, as its relaxation time;
 //   3. bounces back off a wall sliding at u_s = u_c - u_tau^2 y / nu_eff, so
 //      that nu_eff carries the wall stress u_tau^2 across the gap y once the
@@ -74,9 +81,17 @@ void addPop(inout Moments m, uint q, float f) {
 //     wall like the road.
 //   - At tau ~ 1/2 the wall cell still rings; at 128 cells per chord
 //     tau >= 0.515 was stable, 0.51 was not (0.52 also at 256). The floor
-//     stiffens the cell's coupling to the flow above, which thickens the
-//     near-wall deficit (drag about 2.5x the measured value at 0-6 deg).
+//     stiffens the cell's coupling to the flow above.
 //   - The slip must run along the true tangent t (see below).
+//   - y must be the same for every wall cell. With each cell's own distance,
+//     cells at the staircase steps (y ~ 0) slide far slower than those on the
+//     terraces, the mass the two exchange with the wall no longer cancels, and
+//     the airfoil swallows fluid: 0.0064 U c at 256 cells per chord, which reads
+//     as 2 x 0.0064 = 0.013 of extra C_D at zero incidence.
+//   - What net flux remains is measured each batch and taken back evenly over
+//     all wall links (wallLeak, leak.comp).
+//   C_D at 0 deg, 256 cells: 0.0200 without the last two, 0.0107 with zero net
+//   flux only, 0.0071 with both; measured 0.0081, k-omega SST 0.0070.
 //
 // The model is for high Reynolds numbers (FlowParams::wallModel, off by
 // default): below y+ ~ 5 u_s = 0, but the tau floor still applies.
@@ -84,6 +99,7 @@ void addPop(inout Moments m, uint q, float f) {
 // dispatch), so wall-modelled runs are reproducible only to that level.
 const float KAPPA = 0.41, E_WALL = 9.8;   // log law u+ = ln(E y+) / kappa
 const float WM_PROBE = 2.0;               // sample distance along the normal, cells
+const float WM_REF = 1.0;                 // distance at which the slip is evaluated, cells
 
 // Spalding: y+ = u+ + (e^{k u+} - 1 - k u+ - (k u+)^2/2 - (k u+)^3/6) / E.
 float spalding(float up, out float dydu) {
@@ -141,11 +157,11 @@ vec3 nearVelocity(ivec3 c) {
 
 void wallModel(const Nbr b, uint links, inout Moments m, inout vec3 fin) {
     if (links == 0u) return;
-    const float y = float(sdf[b.n]);
+    const float y = WM_REF;
     vec3 nrm = vec3(float(sdf[nb(b, 1u)]) - float(sdf[nb(b, 2u)]),
                     float(sdf[nb(b, 3u)]) - float(sdf[nb(b, 4u)]),
                     float(sdf[nb(b, 5u)]) - float(sdf[nb(b, 6u)]));
-    if (y <= 0.0 || dot(nrm, nrm) < 1e-12) return;
+    if (dot(nrm, nrm) < 1e-12) return;
     nrm = normalize(nrm);
     const ivec3 cp = ivec3(round(vec3(coords(b.n)) + WM_PROBE * nrm));
     const vec3 uo = nearVelocity(cp);
@@ -186,6 +202,7 @@ void wallModel(const Nbr b, uint links, inout Moments m, inout vec3 fin) {
             const float df = 6.0 * slipScale(b, q) * W[q] * rho * us * dot(c, t);
             addPop(m, q, df);
             fin -= c * df;
+            exNet += df;
         }
 }
 
@@ -244,8 +261,8 @@ Moments streamIn(const Nbr b, bool odd, uint solid, bool road, inout vec3 fin) {
         // tonnes of downforce.
         if (rA) a += 6.0 * W[i] * dot(vec3(C[i]), pc.uin.xyz);
         if (rC) c += 6.0 * W[i] * dot(vec3(C[i + 1u]), pc.uin.xyz);
-        if (sm && !rA) fin -= vec3(C[i])      * a;
-        if (sp && !rC) fin -= vec3(C[i + 1u]) * c;
+        if (sm && !rA) { a += W[i] * wallLeak; fin -= vec3(C[i])      * a; exNet += a; exWeight += W[i]; }
+        if (sp && !rC) { c += W[i] * wallLeak; fin -= vec3(C[i + 1u]) * c; exNet += c; exWeight += W[i]; }
         addPop(m, i, a);
         addPop(m, i + 1u, c);
     }

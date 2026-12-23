@@ -50,6 +50,7 @@ const bool ODD = PARITY != 0u;
 #if FORCES
 layout(std430, set = 0, binding = 4) writeonly buffer Partials { vec4 partials[]; };
 shared vec3 sForce[32];
+shared vec2 sMass[32];
 #endif
 // Velocity of the plane just upstream of the outlet, double-buffered by step
 // parity: cells at x = Nx-2 write half (t&1), the outlet reads the other half,
@@ -155,8 +156,8 @@ void storePairs(const Nbr b, const Collision k, uint solid, bool road, inout vec
 #if FORCES
         // Outgoing half: c_out f_out for every population sent at a wall
         // (shifted, i.e. gauge: see streamIn).
-        if (sp && !rC) force += vec3(C[i])      * fa;
-        if (sm && !rA) force += vec3(C[i + 1u]) * fb;
+        if (sp && !rC) { force += vec3(C[i])      * fa; exNet -= fa; }
+        if (sm && !rA) { force += vec3(C[i + 1u]) * fb; exNet -= fb; }
 #endif
         // Bouzidi with the wall at or beyond halfway (q >= 1/2): store the
         // blend of this cell's own two post-collision populations into the
@@ -194,6 +195,7 @@ void cell(uvec3 p, inout vec3 force) {
     // in flight of FP32 to saturate memory).
     const uint solid = (fl & FLAG_WALL) != 0u ? wallLinks(b) : 0u;
     const bool road = (pc.faces & 8u) != 0u && p.y == 1u;
+    if (solid != 0u && pc.wallModel != 0u) wallLeak = plane[2u * pc.Ny * pc.Nz].x;
     vec3 fin = vec3(0.0);
     const Moments m = solid == 0u ? streamIn(b, odd, 0u, false, fin) : streamIn(b, odd, solid, road, fin);
 #if FORCES
@@ -290,13 +292,17 @@ void main() {
     if (p.x < pc.Nx && p.y < pc.Ny && p.z < pc.Nz) cell(p, force);
 #if FORCES
     force = subgroupAdd(force);
-    if (subgroupElect()) sForce[gl_SubgroupID] = force;
+    const vec2 mass = subgroupAdd(vec2(exNet, exWeight));
+    if (subgroupElect()) { sForce[gl_SubgroupID] = force; sMass[gl_SubgroupID] = mass; }
     barrier();
     if (gl_LocalInvocationID.x == 0u) {
         vec3 s = vec3(0.0);
-        for (uint k = 0u; k < gl_NumSubgroups; ++k) s += sForce[k];
+        vec2 ms = vec2(0.0);
+        for (uint k = 0u; k < gl_NumSubgroups; ++k) { s += sForce[k]; ms += sMass[k]; }
         const uvec3 g = gl_WorkGroupID, ng = gl_NumWorkGroups;
-        partials[(g.z * ng.y + g.y) * ng.x + g.x] = vec4(s, 0.0);
+        const uint w = 2u * ((g.z * ng.y + g.y) * ng.x + g.x);
+        partials[w] = vec4(s, 0.0);
+        partials[w + 1u] = vec4(ms, 0.0, 0.0);
     }
 #endif
 }

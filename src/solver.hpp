@@ -117,7 +117,7 @@ private:
     gpu::Context* ctx_ = nullptr;
     GridConfig    g_;
     std::array<gpu::Buffer, 19> ddf_;
-    gpu::Buffer flags_, sdf_, field_, plane_, forcePartials_, statPrev_, statPartials_;
+    gpu::Buffer flags_, sdf_, field_, plane_, forcePartials_, forceSum_, statPrev_, statPartials_;
     std::array<gpu::Buffer, kSlots> forceOut_, statOut_;
     uint32_t statCount_ = 0, statStride_ = 1;
     // step.comp workgroup shape. A sweep on an RTX 5070 Ti (32x8, 32x4,
@@ -126,7 +126,7 @@ private:
     static constexpr uint32_t wgx_ = 32, wgy_ = 8;
 
     gpu::Kernel step_[2], stepForce_[2];      // [parity]
-    gpu::Kernel init_, classify_, wallmask_, pinch_, probe_, stats_, reduce_;
+    gpu::Kernel init_, classify_, wallmask_, pinch_, probe_, stats_, reduce_, leak_;
     VkQueryPool queries_ = VK_NULL_HANDLE;
 };
 

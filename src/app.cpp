@@ -1050,7 +1050,7 @@ void App::drawStats(float x, float width, float height) {
                            formatSi(reSimulated_, "").c_str());
     if (reSimulated_ > 2e4)
         ImGui::TextColored(warn, solver_.flow.wallModel
-            ? "High Re: wall model on; attached\ndrag within ~2-3x, lift good at\nsmall angles (2D airfoil test)"
+            ? "High Re: wall model on; forces\ngood only for attached flow at\nsmall angles (2D airfoil test)"
             : "High Re: boundary layers are\nunresolved (no wall model); trust\ntrends and wakes, not absolute C_D");
     if (road_) ImGui::TextColored(warn, "Road: gaps under the body thinner\nthan 4 cells (%s) are closed",
                                   formatSi(4.0 * dx_, "m").c_str());

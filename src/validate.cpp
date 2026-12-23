@@ -134,6 +134,32 @@ double recirculation(const std::vector<float>& rhoU, const GridConfig& g, double
     return (x0 - xRear) / D;
 }
 
+// Writes a window of the plane z for the flow-field figures (benchmarks/fields.py):
+// a text line "nx ny x0 y0 L U cx cy", then rho, u_x, u_y, signed distance per
+// cell as float32. L is the body length, (cx, cy) its reference point.
+void dumpPlane(gpu::Context& ctx, Solver& s, const std::string& path, const Body& b, double U,
+               double up, double down, double half, uint32_t z) {
+    const GridConfig& g = s.grid();
+    auto cell = [](double v, uint32_t n) { return uint32_t(std::clamp(v, 0.0, double(n - 1))); };
+    const uint32_t x0 = cell(b.center.x - up * b.length, g.nx),   x1 = cell(b.center.x + down * b.length, g.nx);
+    const uint32_t y0 = cell(b.center.y - half * b.length, g.ny), y1 = cell(b.center.y + half * b.length, g.ny);
+    std::vector<float> rhoU;
+    s.probe(rhoU);
+    std::vector<uint16_t> sdf(s.cells() + 1);
+    ctx.download(s.sdf(), sdf.data(), s.cells() * 2);
+    std::FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) { std::fprintf(stderr, "cannot write %s\n", path.c_str()); return; }
+    std::fprintf(f, "%u %u %u %u %g %g %g %g\n", x1 - x0 + 1, y1 - y0 + 1, x0, y0, double(b.length), U,
+                 double(b.center.x), double(b.center.y));
+    for (uint32_t y = y0; y <= y1; ++y)
+        for (uint32_t x = x0; x <= x1; ++x) {
+            const size_t n = (size_t(z) * g.ny + y) * g.nx + x;
+            const float v[4] = {rhoU[4 * n], rhoU[4 * n + 1], rhoU[4 * n + 2], glm::unpackHalf1x16(sdf[n])};
+            std::fwrite(v, sizeof v, 1, f);
+        }
+    std::fclose(f);
+}
+
 Measured cylinder(gpu::Context& ctx, Precision prec, double Re, double cdLit, double lrLit,
                   double stLit) {
     const auto start = std::chrono::steady_clock::now();
@@ -204,7 +230,10 @@ Measured sphere(gpu::Context& ctx, Precision prec, double Re) {
     geo.create(ctx);
     Body b;
     b.shape = Shape::Sphere;
-    b.center = {140.f, 120.f * k + 0.3f, 120.f * k + 0.3f};
+    // WT_DUMP=PREFIX writes the final mid-plane to PREFIX_reRE.bin. The sphere is
+    // then centred in z, so that it sheds in the plane written.
+    const char* dump = std::getenv("WT_DUMP");
+    b.center = {140.f, 120.f * k + 0.3f, dump ? 120.f * k - 0.5f : 120.f * k + 0.3f};
     b.length = D;
     geo.apply(s, b);
     ctx.submitNow([&](VkCommandBuffer cmd) { s.reset(cmd); });
@@ -215,6 +244,7 @@ Measured sphere(gpu::Context& ctx, Precision prec, double Re) {
     const double area = 3.14159265358979 * 0.25 * D * D;
     m.cd = h.meanDrag() / (0.5 * kU * kU * area);
     m.cdLit = sphereDragExperiment(Re);
+    if (dump) dumpPlane(ctx, s, std::string(dump) + "_re" + std::to_string(int(Re)) + ".bin", b, kU, 1.5, 8.0, 2.0, 120 * k);
     if (std::abs(Re - 100) < 1) {
         std::vector<float> rhoU;
         s.probe(rhoU);
@@ -332,6 +362,9 @@ Turbulent cylinder3900(gpu::Context& ctx, Precision prec, float D) {
 //   WT_TCONV settle,average in convective times c/U (default 40,30)
 //   WT_FLOW  auto (default), laminar or les
 //   WT_BOX   tunnel length,height in chords (default 24,20)
+//   WT_U     inlet speed in lattice units (default 0.06, Mach 0.10)
+//   WT_DY    height of the chord line above ny/2 in cells (default 0.3; -0.5 is symmetric)
+//   WT_DUMP  PREFIX: write the final flow field near the airfoil to PREFIX_AOA.bin
 //   WT_WALL  1: law-of-the-wall model at the airfoil (FlowParams::wallModel)
 //   WT_SGS   wale: WALE instead of Smagorinsky (also for --validate turbulent)
 // Auto is the app's policy (scaleFlow): laminar while the grid resolves the
@@ -352,6 +385,8 @@ void airfoilSuite(gpu::Context& ctx, Precision prec, float chord, bool& ok) {
     double tWarm = 40, tAvg = 30;
     if (!env("WT_TCONV").empty()) std::sscanf(env("WT_TCONV").c_str(), "%lf,%lf", &tWarm, &tAvg);
 
+    const float U = env("WT_U").empty() ? kU : float(std::atof(env("WT_U").c_str()));
+    const float dy = env("WT_DY").empty() ? 0.3f : float(std::atof(env("WT_DY").c_str()));
     double boxL = 24, boxH = 20;
     if (!env("WT_BOX").empty()) std::sscanf(env("WT_BOX").c_str(), "%lf,%lf", &boxL, &boxH);
     GridConfig g;
@@ -359,11 +394,11 @@ void airfoilSuite(gpu::Context& ctx, Precision prec, float chord, bool& ok) {
     g.nz = env("WT_SPAN").empty() ? 1u : uint32_t(std::max(1, std::atoi(env("WT_SPAN").c_str())));
     g.precision = prec; g.farFieldY = true; g.farFieldZ = false;
     const std::string flow = env("WT_FLOW");
-    FlowScaling fs = scaleFlow(Re, chord, kU, flow == "les" ? 2 : 0);
+    FlowScaling fs = scaleFlow(Re, chord, U, flow == "les" ? 2 : 0);
     if (flow == "laminar") {   // exactly this Re, no model (the app's Laminar caps Re instead)
-        fs.tau = float(0.5 + 3.0 * kU * chord / Re); fs.smagorinsky = 0.f; fs.reSimulated = float(Re);
+        fs.tau = float(0.5 + 3.0 * U * chord / Re); fs.smagorinsky = 0.f; fs.reSimulated = float(Re);
     }
-    const uint32_t tu = uint32_t(chord / kU);
+    const uint32_t tu = uint32_t(chord / U);
     const uint32_t warm = uint32_t(tWarm * tu), window = uint32_t(tAvg * tu);
     std::printf("\n  NACA 0012 POLAR: Re %.4g (simulated %.4g), chord %.0f cells, %u x %u x %u (%.1fM cells)\n",
                 Re, double(fs.reSimulated), chord, g.nx, g.ny, g.nz, double(g.nx) * g.ny * g.nz / 1e6);
@@ -378,18 +413,18 @@ void airfoilSuite(gpu::Context& ctx, Precision prec, float chord, bool& ok) {
     geo.create(ctx);
     for (const double a : aoa) {
         const auto start = std::chrono::steady_clock::now();
-        s.flow.tau = fs.tau; s.flow.smagorinsky = fs.smagorinsky; s.flow.uIn = kU;
+        s.flow.tau = fs.tau; s.flow.smagorinsky = fs.smagorinsky; s.flow.uIn = U;
         s.flow.wallModel = env("WT_WALL") == "1";
         s.flow.wale = env("WT_SGS") == "wale";
         Body b;
         b.shape = Shape::Wing;
-        b.center = {8.f * chord, 0.5f * float(g.ny) + 0.3f, 0.f};
+        b.center = {8.f * chord, 0.5f * float(g.ny) + dy, 0.f};
         b.length = chord;
         b.pitch = float(a);
         geo.apply(s, b);
         ctx.submitNow([&](VkCommandBuffer cmd) { s.reset(cmd); });
         const ForceHistory h = run(ctx, s, warm, window, 50, warm / 4.f);
-        const double q = 0.5 * kU * kU * chord * g.nz;
+        const double q = 0.5 * U * U * chord * g.nz;
         double cl = 0, rms = 0;
         for (double l : h.lift) cl += l;
         cl /= double(h.lift.size());
@@ -397,8 +432,12 @@ void airfoilSuite(gpu::Context& ctx, Precision prec, float chord, bool& ok) {
         rms = std::sqrt(rms / double(h.lift.size()));
         const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
         std::printf("  POLAR %5.1f  %7.4f  %7.4f  %7.4f  %5.3f  %8.1f  %7.0f\n", a, cl / q, h.meanDrag() / q,
-                    rms / q, h.frequency() * chord / kU, sec, double(s.cells()) * double(s.t) / sec / 1e6);
+                    rms / q, h.frequency() * chord / U, sec, double(s.cells()) * double(s.t) / sec / 1e6);
         std::fflush(stdout);
+        if (!env("WT_DUMP").empty()) {
+            char name[32]; std::snprintf(name, sizeof name, "_%04.1f.bin", a);
+            dumpPlane(ctx, s, env("WT_DUMP") + name, b, U, 1.0, 2.5, 1.0, 0);
+        }
     }
     geo.destroy();
     s.destroy();
