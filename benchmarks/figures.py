@@ -104,32 +104,34 @@ def main(results, ladson_path, cfl3d_path, out, xfoil_dir=None):
             ls = "--" if case == "re6e6_2d_c256.txt" and "re6e6_3d_c128.txt" in runs else "-"
             ax.plot([p["aoa"] for p in r], [p["cl" if k == 1 else "cd"] for p in r], color=color,
                     marker=marker, ls=ls, label=label)
+        other = [p for c, r in runs.items() if c.startswith("re6e6_wm_2d_c256_dy") for p in r]
+        ax.plot([p["aoa"] for p in other], [p["cl" if k == 1 else "cd"] for p in other], color=WM, marker="D",
+                mfc="white", ls="none", label="LBM, wall model, other grid positions")
         ax.set_xlabel(r"angle of attack $\alpha$ [deg]"); ax.set_ylabel(yl)
     axs[1].set_yscale("log")
     axs[0].legend(loc="upper center", bbox_to_anchor=(1.1, -0.2), ncol=2)
     fig.savefig(f"{out}/polar_re6e6.pdf"); plt.close(fig)
 
-    # Cost: C_L and C_D at 4 deg against wall time per angle, each solver's resolution
-    # ladder, as the deviation from OpenFOAM's finest mesh.
+    # Convergence at 4 deg: C_L and C_D against resolution, as the deviation from
+    # OpenFOAM's finest mesh. FP32 and FP16C storage share the LBM hue.
     ref = next(p for p in runs["lams_fine"] if p["aoa"] == 4)
     fig, axs = plt.subplots(1, 2, figsize=(6.6, 2.6), gridspec_kw={"wspace": 0.35})
-    ladders = (("LBM, 64/128/256 cells/chord, 40 $c/U$", LBM, "o", "-",
-                ["re1000_c64_t40.txt", "re1000_c128_t40.txt", "re1000_c256_t40.txt"]),
-               ("LBM, 64/128/256 cells/chord, 15 $c/U$", LBM, "s", "--",
-                ["short_c64_t10_5.txt", "short_c128_t10_5.txt", "short_c256_t10_5.txt"]),
-               ("OpenFOAM steady, 38k/134k/512k cells", OF, "^", "-",
-                ["lams_coarse", "lams_medium", "lams_fine"]),
-               ("OpenFOAM transient, 134k cells", OF, "v", "none", ["lam_medium"]))
+    ladders = (("LBM, 32-bit storage (FP32)", LBM, "o", "-",
+                [(c, f"re1000_c{c}_fp32.txt") for c in (48, 64, 96, 128, 256)]),
+               ("LBM, 16-bit storage (FP16C)", LBM, "s", "--",
+                [(c, f"re1000_c{c}_t40.txt") for c in (64, 128, 256)]),
+               ("OpenFOAM, steady", OF, "^", "-", [(100, "lams_coarse"), (200, "lams_medium"), (400, "lams_fine")]))
     for ax, key, yl in ((axs[0], "cl", r"$C_L$ deviation [%]"), (axs[1], "cd", r"$C_D$ deviation [%]")):
         ax.axhline(0, color=REF, lw=0.8)
         for label, color, marker, ls, cases in ladders:
-            pts = [p for c in cases if c in runs for p in runs[c] if p["aoa"] == 4]
-            if pts:
-                ax.plot([p["seconds"] for p in pts], [100 * (p[key] / ref[key] - 1) for p in pts], color=color,
-                        marker=marker, ls=ls, label=label, mfc="white" if ls != "-" else color)
-        ax.set_xscale("log"); ax.set_xlabel("wall time per angle [s]"); ax.set_ylabel(yl)
-    axs[0].legend(loc="upper center", bbox_to_anchor=(1.15, -0.22), ncol=2)
-    fig.savefig(f"{out}/cost_re1000.pdf"); plt.close(fig)
+            pts = [(n, p) for n, c in cases if c in runs for p in runs[c] if p["aoa"] == 4]
+            ax.plot([n for n, _ in pts], [100 * (p[key] / ref[key] - 1) for _, p in pts], color=color,
+                    marker=marker, ls=ls, label=label, mfc="white" if ls == "--" else color)
+        ax.set_xscale("log"); ax.set_xticks([50, 100, 200, 400], ["50", "100", "200", "400"]); ax.minorticks_off()
+        ax.set_xlabel("cells per chord, or points per surface"); ax.set_ylabel(yl)
+    axs[1].set_ylim(-3, 3)
+    axs[0].legend(loc="upper center", bbox_to_anchor=(1.15, -0.22), ncol=3)
+    fig.savefig(f"{out}/convergence_re1000.pdf"); plt.close(fig)
 
 
 if __name__ == "__main__":

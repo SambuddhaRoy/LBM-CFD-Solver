@@ -72,6 +72,10 @@ up to the wall diverges. The test prints the wake length but does not fail on it
 
 ![Lift and drag at Re 1000](figures/polar_re1000.png)
 
+Vorticity at 16 degrees, same phase of the shedding cycle:
+
+![Vorticity at 16 degrees, this solver and OpenFOAM](figures/fields_re1000.png)
+
 | Flow | This solver | OpenFOAM v2506 | Agreement |
 |---|---|---|---|
 | Steady, 4 degrees | 211 s (256 cells) | 8 s with meshing | both within 1.5% of a fine OpenFOAM mesh |
@@ -87,7 +91,14 @@ both codes.
 | Re | This solver | OpenFOAM | Time, this solver | Time, OpenFOAM |
 |---|---|---|---|---|
 | 100 | 1.141 | 1.130 | 119 s | 587 s with meshing |
-| 300 | 0.683 | 0.680 | 166 s | 6.6 h |
+| 300, FP32 | 0.681 | 0.680 | 321 s | 6.6 h |
+| 300, FP16C | 0.683 | 0.680 | 166 s | 6.6 h |
+
+![Air speed behind the sphere, this solver and OpenFOAM](figures/fields_sphere.png)
+
+**Use FP32 for this wake.** FP16C gets the mean drag right but weakens the shedding: the side
+force coefficient swings between 0.040 and 0.048, against 0.054 to 0.080 in FP32 and 0.043 to
+0.088 in OpenFOAM.
 
 Both used the default narrow tunnel, which is why drag is about 4% above the
 published 1.087 and 0.653 in both.
@@ -96,15 +107,33 @@ published 1.087 and 0.653 in both.
 
 ![Lift and drag at Re 6 million](figures/polar_re6e6.png)
 
-This is the regime of real wings, and **this solver is not accurate here.** The first
-cell is hundreds of times thicker than the layer that sets the friction.
+Speed and pressure at 4 degrees, with the wall model:
+
+![Speed and pressure at 4 degrees, this solver and OpenFOAM](figures/fields_re6e6.png)
+
+This is the regime of real wings. The first cell is hundreds of times thicker than the
+layer that sets the friction, so **this solver needs its wall model here, and even then
+is reliable only at small angles.**
 
 | Method | Lift | Drag |
 |---|---|---|
-| XFOIL | 3 to 5% high | within 3.4% up to 12 degrees |
-| OpenFOAM, k-omega SST | within 2% up to 16 degrees | 14% below CFL3D at 0 degrees, 19% above experiment at 10 |
-| This solver, no wall model | 11 to 20% low from 4 to 16 degrees | 3 to 21 times too high |
-| This solver, wall model | within 10% from 2 to 6 degrees, 14 to 29% low from 8 to 17 | 2.3 to 2.7 times too high up to 6 degrees |
+| XFOIL | 4 to 7% high | within 3.5% up to 12 degrees |
+| OpenFOAM, k-omega SST | within 4% from 2 to 16 degrees | 14% below CFL3D at 0 degrees, 21% above experiment at 10 |
+| This solver, no wall model | 10 to 19% low from 4 to 16 degrees | 3 to 21 times too high |
+| This solver, wall model, as plotted | within 3% from 4 to 10 degrees, 8% low at 2 and 12, 12 to 23% low from 14 to 17 | within 17% up to 6 degrees, 28% high at 8, 51% high at 10, 2 to 6 times too high from 14 to 17 |
+| Same, wing moved by less than a cell | 1% low to 9% high at 4 degrees, 2 to 21% low at 10 | up to 12% high at 4 degrees, 1.5 to 2.1 times too high at 10 |
+
+**The wall-model result depends on where the wing sits on the grid.** The plotted position
+happens to give the best lift at 8 and 10 degrees, so read the last row as the real accuracy.
+We do not know the cause yet. `WT_DY` sets the position. At Re 1000, without the wall
+model, the same test changes lift by 2.9% and drag by 0.2%.
+
+Earlier versions of the wall model reported 2.3 to 2.7 times too much drag. The model
+leaked mass into the airfoil, and a body that absorbs fluid feels a false drag. All wall
+cells now slide at a speed taken at the same distance from the wall, and the solver
+measures the remaining net flux and cancels it (`shaders/leak.comp`). Part of the good
+drag at 0 degrees is still luck: the nose loses too much energy and the rest of the
+surface too little.
 
 The experiment is Ladson 1988. The OpenFOAM results come from the 449 x 129 NASA
 grid. The finer 897 x 257 grid converged to a different solution, so they are not
@@ -113,8 +142,11 @@ confirmed by a grid study.
 ## 16-bit storage
 
 On the Re 100 cylinder, FP16C changes drag by 0.9% from FP32. On a laminar flat
-plate the boundary layer comes out 2 to 6% too thin. Use FP32 when friction drag
-matters.
+plate the boundary layer comes out 2 to 6% too thin. On the Re 1000 airfoil its rounding
+error grows with resolution, so a grid study needs FP32. It also weakens the vortex shedding of the Re 300 sphere.
+Use FP32 when friction drag or a weakly unsteady wake matters.
+
+![Grid convergence in FP32 and FP16C](figures/convergence_re1000.png)
 
 ## Stability
 
@@ -170,8 +202,8 @@ The interactive app, with rendering and force measurement:
 
 ## Known limits
 
-- **Friction drag at high Reynolds number** is unreliable, with or without the wall
-  model. The wall model has been tested on one airfoil in 2D.
+- **Drag at high Reynolds number** is unreliable without the wall model, and with it
+  beyond small angles. The wall model has been tested on one airfoil in 2D.
 - **The turbulent wake length** is 27 to 40% too long at Re 3900.
 - **No local refinement.** The grid is equally fine everywhere, so detail is
   expensive. Below 32 cells across the body the app warns.
@@ -181,4 +213,6 @@ The interactive app, with rendering and force measurement:
   above 10%.
 - **Low speed only.** The app flags Mach numbers above 0.3 but does not model
   compressibility or heat.
-- **One GPU**, tested on Windows with NVIDIA hardware.
+- **One GPU**, tested on Windows. All results are from an NVIDIA card. On an AMD
+  integrated GPU (Ryzen 7 9700X) the self-test passes, with FP16S about 30 times less
+  exact than on NVIDIA; the default FP16C is not affected.

@@ -38,8 +38,8 @@ Press `Space` to pause, `R` to restart the flow, `V` to switch between slice and
 3D view, and `1` to `4` to change what is drawn. Drop an STL, OBJ, glTF, FBX or
 PLY file on the window to test your own model.
 
-The code has only been built on Windows and run on NVIDIA cards. It uses no
-NVIDIA-specific features, so reports from other systems are welcome.
+The code has only been built on Windows. All benchmarks used an NVIDIA card; on an AMD
+integrated GPU the self-test passes. Reports from other systems are welcome.
 
 ## How far can you trust the numbers?
 
@@ -50,10 +50,10 @@ on the 8-core CPU of the same computer. No result is corrected or tuned.
 |---|---|---|
 | Cylinder and sphere, Re 10 to 300 | drag within 4% of published values, shedding frequency within 2% | minutes |
 | NACA 0012 wing shedding vortices, Re 1000 | within 6% of OpenFOAM | 70 s, OpenFOAM 20 to 32 min |
-| Sphere shedding vortices, Re 300 | drag within 0.4% of OpenFOAM | 166 s, OpenFOAM 6.6 h |
+| Sphere shedding vortices, Re 300, FP32 storage | drag within 0.2% of OpenFOAM | 321 s, OpenFOAM 6.6 h |
 | Steady NACA 0012 wing, Re 1000 | within 1.5% of OpenFOAM | 211 s, OpenFOAM 8 s |
 | Turbulent cylinder wake, Re 3900 | drag within 2.5% and base pressure within 7% of experiment, but the wake bubble is 27 to 40% too long | 16 min |
-| NACA 0012 wing, Re 6 million | **drag 2.3 to 2.7 times too high** at small angles, with the wall model on | 10 min |
+| NACA 0012 wing, Re 6 million, wall model on | at 4 degrees, lift within 9% and drag within 12% of experiment; **at 10 degrees, lift up to 21% low and drag 1.5 to 2.1 times too high, depending on where the wing sits on the grid; stall too early** | 10 min |
 
 In short:
 

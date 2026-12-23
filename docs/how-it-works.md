@@ -19,7 +19,7 @@ speed, pressure and stress are sums over the 19 numbers.
 | Collision | recursive regularized BGK [1], which filters out noise that otherwise makes low-viscosity runs unstable |
 | Turbulence | Smagorinsky model with constant 0.12, switched on when Re > (2N)^(4/3) for a body N cells long |
 | Walls | interpolated bounce-back [2], so a curved wall sits at its true position between cells |
-| Wall model | optional, off by default: Spalding's law of the wall [3] through a sliding wall |
+| Wall model | optional, off by default: Spalding's law of the wall [3] through a sliding wall, with the net mass flux through the body held at zero |
 | Inlet and sides | fixed wind speed; the sides can also be periodic |
 | Outlet | fixed pressure, no backflow, and a damping zone over the last 16 cells |
 | Forces | momentum exchanged at the wall [4], in gauge pressure |
