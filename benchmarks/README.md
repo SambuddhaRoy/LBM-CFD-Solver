@@ -7,7 +7,8 @@ The results behind [docs/validation.md](../docs/validation.md) and the paper.
 | File | Contents |
 |---|---|
 | `results/naca0012.csv` | NACA 0012 lift, drag, r.m.s. lift, Strouhal number and wall time, this solver and OpenFOAM |
-| `results/xfoil/` | XFOIL polars at Re 6 million: transition forced at 5% chord (`polar_0.05.txt`) and free (`polar_1.0.txt`) |
+| `results/xfoil/` | XFOIL polars at Re 6 million: transition forced at 5% chord (`polar_0.05.txt`) and free (`polar_1.0.txt`); Re 1 and 20 million, forced (`polar_re1e6_0.05.txt`, `polar_re2e7_0.05.txt`) |
+| `results/wall_model_ablation.csv` | NACA 0012 at Re 6 million with one part of the wall model switched off at a time |
 | `results/throughput.csv` | every throughput run, this solver and FluidX3D |
 
 Case names in `naca0012.csv` (`cN` is N cells per chord):
@@ -21,6 +22,7 @@ Case names in `naca0012.csv` (`cN` is N cells per chord):
 | `short_cN_tS_A` | 4 degrees, S to settle and A averaged |
 | `re6e6_2d`, `re6e6_3d` | Re 6 million, LES without the wall model |
 | `re6e6_wm_2d` | with the wall model, tunnel 12 x 10 chords, wing 5 chords behind the inlet (`WT_BOX=12,10 WT_UP=5`); 256 cells: 20 convective times to settle, then 10 averaged up to 12 degrees, 30 + 15 above; 128 cells: 30 + 15; 48 cells: 40 + 20 |
+| `re1e6_wm_2d`, `re2e7_wm_2d` | same at Re 1 and 20 million |
 | `..._box24x20` | tunnel 24 x 20 chords, wing 8 chords behind the inlet |
 | `..._dyD` | airfoil D cells off its usual height on the grid row (usual: 0.3; -0.5 and 0 are symmetric) |
 | `lam_medium` | OpenFOAM, Re 1000, time-dependent (`pimpleFoam`), 134k cells |

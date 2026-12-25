@@ -234,17 +234,21 @@ is 13 to 19% too high at 16.
 These runs use a tunnel 12 chords long and 10 high, with the wing 5 chords behind the inlet.
 A tunnel twice the size changes the result at 10 degrees by 0.2% in lift and 5% in drag.
 
-We found the faults listed below on this same wing, so the table above is not an
-independent test. No constant was fitted to the lift or drag, but the 0.2-cell limit and the
-minimum viscosity at the wall were chosen for stability here.
+**Drag depends on one setting.** The model works out the slip at a fixed distance from the
+wall, one cell (`WM_REF` in `shaders/stream.glsl`). With half a cell, drag at 0 degrees is
+0.0148, with one and a half it is 0.0050, and finer cells do not reduce the difference. We kept
+one cell, the grid spacing, everywhere, but have no independent argument for it. We also found
+the faults listed below on this same wing, so the table above is not an independent test.
+[`wall_model_ablation.csv`](../benchmarks/results/wall_model_ablation.csv) has the results with
+each part of the model switched off in turn.
 
 As a check, we ran two Reynolds numbers not used in that work, at 256 cells, against XFOIL
-(brackets; transition at 5% chord). Drag there is within 27%, and lift within 7%:
+(brackets; transition at 5% chord). Drag there is within 28%, and lift within 7%:
 
 | Reynolds number | Angle | Lift | Drag |
 |---|---|---|---|
 | 1 million | 4 | 0.434 (0.447) | 0.0146 (0.0115) |
-| 1 million | 10 | 0.999 (1.074) | 0.0213 (0.0168) |
+| 1 million | 10 | 0.999 (1.074) | 0.0214 (0.0168) |
 | 20 million | 4 | 0.463 (0.463) | 0.0066 (0.0068) |
 | 20 million | 10 | 1.112 (1.133) | 0.0105 (0.0093) |
 
@@ -269,7 +273,8 @@ The faults were:
   (`shaders/classify.comp`).
 - **Drag misread at 0 degrees.** The model switched off abruptly near the stagnation point,
   and one cell flipped on every other step. The slip now fades out.
-- **Mass leak.** A body that absorbs fluid feels a false drag. The solver measures the net
+- **Mass leak.** A body that absorbs fluid feels a false drag, and one that emits it a false
+  thrust: uncorrected, drag at 0 degrees and 128 cells is 0.0026. The solver measures the net
   flux through the wall and cancels it (`shaders/leak.comp`).
 
 `WT_DY` sets the wing's position on the grid. The Re 1000 results above predate the thin-tail
@@ -363,6 +368,7 @@ The interactive app, with rendering and force measurement:
 
 - **Drag at high Reynolds number** is unreliable without the wall model. With it, drag of the
   one wing tested is up to 34% high at 256 cells along the chord, and a rough guide only at 48.
+  It also depends on the distance at which the model works out the slip.
 - **Stall** comes out too weak at 256 cells and is missed on coarser grids.
 - **The turbulent wake length** is 27 to 40% too long at Re 3900.
 - **Finer grids** form boxes round the body only, not along the wake, and only in the
