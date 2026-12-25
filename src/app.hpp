@@ -47,6 +47,8 @@ struct StartSetup {
     bool        road = false;            // moving ground under the body
     float       speed = 30.f;            // wind speed, m/s
     int         flowModel = 0;           // 0 auto, 1 laminar, 2 LES
+    int         regime = 0;              // see App::regime_
+    int         refine = 0;              // finer grids round the body
     std::string capturePath;
     std::string uiTestDir;               // run the GUI interaction test, screenshots here
     uint32_t    captureFrames = 300;
@@ -74,10 +76,13 @@ private:
     void rebuildSolver();                    // grid or precision changed
     void applyGeometry();                    // body changed: keeps the flow
     void resetFlow();
+    void updateFluid();                      // properties, Re and Mach from the settings
     void updateScaling();                    // physical units -> tau
+    bool wantGas() const;                    // the settings call for the compressible solver
     void fitView();
     glm::vec3 bodyBoundsHalf() const;
     double referenceArea() const;
+    bool   spansTunnel() const;      // a 2D section: full span, no yaw or roll
 
     void frame();
     void collectResults(Frame& f, uint32_t slot);
@@ -114,12 +119,15 @@ private:
     Body      body_;
     std::string meshName_, meshNote_;
     bool      running_ = true;
+    bool      wallModel_ = false;            // wanted; on only at high Re with LES (updateScaling)
     bool      geometryDirty_ = false, resetRequested_ = false, rebuildRequested_ = false;
     Ambient    ambient_;                     // fluid, temperature, pressure
     Properties props_;                       // derived from ambient_
     float      altitude_ = 0.f;              // m, standard-atmosphere helper
     bool       absolutePressure_ = false;    // colour bar in absolute pressure
     int        flowModel_ = 0;               // 0 auto, 1 laminar (no model), 2 turbulent (LES)
+    int        regime_ = 0;                  // solver: 0 by Mach number, 1 low speed, 2 compressible
+    int        refineLevels_ = 0;            // finer grids round the body, wanted
     float      reResolved_ = 0.f;            // highest Re the grid resolves without a model
     float     speed_ = 30.f;                 // m/s
     float     length_ = 1.f;                 // m, body reference length

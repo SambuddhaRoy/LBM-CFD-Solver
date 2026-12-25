@@ -46,6 +46,19 @@ uint32_t boxScale() {
     return v ? uint32_t(std::max(1, std::atoi(v))) : 1u;
 }
 
+// WT_LEVELS: finer grids round the body. Body sizes stay those on the finest
+// grid, so the outer grid gets 2^levels coarser and the tunnel stays the same.
+int refineLevels() {
+    const char* v = std::getenv("WT_LEVELS");
+    return v ? std::clamp(std::atoi(v), 0, 5) : 0;
+}
+float fineness() { return float(1 << refineLevels()); }
+void refine(const Geometry& geo, Solver& s, const Body& b) {
+    if (geo.refine(s, b, refineLevels())) return;
+    std::fprintf(stderr, "error: the finer grids do not fit in the tunnel\n");
+    std::exit(1);
+}
+
 struct Measured {
     double cd = 0, cdLit = 0;
     double st = 0, stLit = 0;                // 0 = steady case
@@ -101,7 +114,7 @@ struct ForceHistory {
 
 // Runs `warm` steps, then samples forces every `every` steps for `window`.
 ForceHistory run(gpu::Context& ctx, Solver& s, uint32_t warm, uint32_t window, uint32_t every,
-                 float kickSteps) {
+                 float kickSteps, float vortexSpan = 0.f) {
     ForceHistory h;
     const uint64_t t0 = s.t;
     while (s.t - t0 < uint64_t(warm) + window) {
@@ -109,7 +122,9 @@ ForceHistory run(gpu::Context& ctx, Solver& s, uint32_t warm, uint32_t window, u
         // promptly; it is switched off long before measurement.
         s.flow.turbulence = (s.t - t0) < uint64_t(kickSteps) ? 0.03f : 0.f;
         const bool sample = (s.t - t0) >= warm;
-        ctx.submitNow([&](VkCommandBuffer cmd) { s.recordSteps(cmd, every, false, sample, 0); });
+        ctx.submitNow([&](VkCommandBuffer cmd) { s.recordSteps(cmd, every, false, sample || vortexSpan > 0, 0); });
+        if (vortexSpan > 0)
+            s.flow.circulation = followCirculation(s.flow.circulation, s.forces(0)[1], s.flow.uIn, vortexSpan, every);
         if (sample) {
             const auto f = s.forces(0);
             h.t.push_back(double(s.t));
@@ -144,7 +159,7 @@ void dumpPlane(gpu::Context& ctx, Solver& s, const std::string& path, const Body
     const uint32_t x0 = cell(b.center.x - up * b.length, g.nx),   x1 = cell(b.center.x + down * b.length, g.nx);
     const uint32_t y0 = cell(b.center.y - half * b.length, g.ny), y1 = cell(b.center.y + half * b.length, g.ny);
     std::vector<float> rhoU;
-    s.probe(rhoU);
+    s.probeAll(rhoU);
     std::vector<uint16_t> sdf(s.cells() + 1);
     ctx.download(s.sdf(), sdf.data(), s.cells() * 2);
     std::FILE* f = std::fopen(path.c_str(), "wb");
@@ -163,10 +178,10 @@ void dumpPlane(gpu::Context& ctx, Solver& s, const std::string& path, const Body
 Measured cylinder(gpu::Context& ctx, Precision prec, double Re, double cdLit, double lrLit,
                   double stLit) {
     const auto start = std::chrono::steady_clock::now();
-    const float D = 40.f;
+    const float fine = fineness(), D = 40.f / fine;
     GridConfig g;
     const uint32_t k = boxScale();
-    g.nx = 1600 * k; g.ny = 800 * k; g.nz = 1;
+    g.nx = uint32_t(40 * k * D); g.ny = uint32_t(20 * k * D); g.nz = 1;
     g.precision = prec; g.farFieldY = true; g.farFieldZ = false;
     Solver s;
     s.create(ctx, g);
@@ -177,17 +192,18 @@ Measured cylinder(gpu::Context& ctx, Precision prec, double Re, double cdLit, do
     geo.create(ctx);
     Body b;
     b.shape = Shape::Cylinder;
-    b.center = {400.f * k, 400.f * k + 0.3f, 0.f};   // 10 D upstream, 30 D downstream (k = 1)
+    b.center = {10 * k * D, 10 * k * D + 0.3f, 0.f};   // 10 D upstream, 30 D downstream (k = 1)
     b.length = D;
+    refine(geo, s, b);
     geo.apply(s, b);
     ctx.submitNow([&](VkCommandBuffer cmd) { s.reset(cmd); });
 
     // Long enough to settle: ~20 flow-throughs of the body for the steady
     // cases, and ~15 shedding periods averaged for the unsteady ones.
     const bool shedding = stLit > 0;
-    const uint32_t warm = shedding ? 90000 : 120000;
-    const uint32_t window = shedding ? 70000 : 6000;
-    const ForceHistory h = run(ctx, s, warm, window, 50, warm / 3.f);
+    const uint32_t warm = uint32_t((shedding ? 90000 : 120000) / fine);
+    const uint32_t window = uint32_t((shedding ? 70000 : 6000) / fine);
+    const ForceHistory h = run(ctx, s, warm, window, uint32_t(50 / fine), warm / 3.f);
 
     Measured m;
     const double q = 0.5 * kU * kU * D;       // per unit span, rho = 1
@@ -195,8 +211,8 @@ Measured cylinder(gpu::Context& ctx, Precision prec, double Re, double cdLit, do
     m.st = h.frequency() * D / kU; m.stLit = stLit;
     if (lrLit > 0) {
         std::vector<float> rhoU;
-        s.probe(rhoU);
-        m.lr = recirculation(rhoU, g, b.center.x + 0.5 * D, 400 * k, 0, D);
+        s.probeAll(rhoU);
+        m.lr = recirculation(rhoU, g, b.center.x + 0.5 * D, uint32_t(10 * k * D), 0, D);
         m.lrLit = lrLit;
     }
     geo.destroy();
@@ -216,10 +232,10 @@ double sphereDragExperiment(double Re) {
 
 Measured sphere(gpu::Context& ctx, Precision prec, double Re) {
     const auto start = std::chrono::steady_clock::now();
-    const float D = 40.f;
+    const float fine = fineness(), D = 40.f / fine;
     GridConfig g;
-    const uint32_t k = boxScale();
-    g.nx = 480; g.ny = 240 * k; g.nz = 240 * k;   // blockage 2.2% / k^2
+    const uint32_t k = boxScale(), mid = uint32_t(3 * k * D);
+    g.nx = uint32_t(12 * D); g.ny = 2 * mid; g.nz = 2 * mid;   // blockage 2.2% / k^2
     g.precision = prec;
     Solver s;
     s.create(ctx, g);
@@ -233,22 +249,23 @@ Measured sphere(gpu::Context& ctx, Precision prec, double Re) {
     // WT_DUMP=PREFIX writes the final mid-plane to PREFIX_reRE.bin. The sphere is
     // then centred in z, so that it sheds in the plane written.
     const char* dump = std::getenv("WT_DUMP");
-    b.center = {140.f, 120.f * k + 0.3f, dump ? 120.f * k - 0.5f : 120.f * k + 0.3f};
+    b.center = {3.5f * D, mid + 0.3f, dump ? mid - 0.5f : mid + 0.3f};
     b.length = D;
+    refine(geo, s, b);
     geo.apply(s, b);
     ctx.submitNow([&](VkCommandBuffer cmd) { s.reset(cmd); });
     // Re >= 300 is unsteady (hairpin shedding): average over a longer window.
-    const ForceHistory h = run(ctx, s, 36000, Re >= 300 ? 20000 : 4000, 50, 0.f);
+    const ForceHistory h = run(ctx, s, uint32_t(36000 / fine), uint32_t((Re >= 300 ? 20000 : 4000) / fine), uint32_t(50 / fine), 0.f);
 
     Measured m;
     const double area = 3.14159265358979 * 0.25 * D * D;
     m.cd = h.meanDrag() / (0.5 * kU * kU * area);
     m.cdLit = sphereDragExperiment(Re);
-    if (dump) dumpPlane(ctx, s, std::string(dump) + "_re" + std::to_string(int(Re)) + ".bin", b, kU, 1.5, 8.0, 2.0, 120 * k);
+    if (dump) dumpPlane(ctx, s, std::string(dump) + "_re" + std::to_string(int(Re)) + ".bin", b, kU, 1.5, 8.0, 2.0, mid);
     if (std::abs(Re - 100) < 1) {
         std::vector<float> rhoU;
-        s.probe(rhoU);
-        m.lr = recirculation(rhoU, g, b.center.x + 0.5 * D, 120 * k, 120 * k, D);
+        s.probeAll(rhoU);
+        m.lr = recirculation(rhoU, g, b.center.x + 0.5 * D, mid, mid, D);
         m.lrLit = 0.88;                       // Johnson & Patel (1999), Re = 100
     }
     geo.destroy();
@@ -262,92 +279,125 @@ Measured sphere(gpu::Context& ctx, Precision prec, double Re) {
 // Compared with wind-tunnel measurements: Norberg (drag 0.98, base pressure
 // -0.88), Parnaudeau et al. 2008 PIV (Strouhal 0.208, recirculation length
 // 1.51 D).
+// To vary the setup: WT_BOX length,height,upstream in D (25,20,10), WT_SPAN in D
+// (pi), WT_TCONV settle,average in D/U (60,60), WT_U (0.06), WT_CS (0.12).
 struct Turbulent { Measured m; double cpb = 0, cpbLit = -0.88; };
 
 Turbulent cylinder3900(gpu::Context& ctx, Precision prec, float D) {
     const auto start = std::chrono::steady_clock::now();
+    D /= fineness();
+    auto envf = [](const char* k, double d) { const char* v = std::getenv(k); return v ? std::atof(v) : d; };
+    const float U0 = float(envf("WT_U", kU));
+    double bx = 25, by = 20, up = 10, tw = 60, ta = 60;
+    if (const char* v = std::getenv("WT_BOX")) std::sscanf(v, "%lf,%lf,%lf", &bx, &by, &up);
+    if (const char* v = std::getenv("WT_TCONV")) std::sscanf(v, "%lf,%lf", &tw, &ta);
     GridConfig g;
-    g.nx = uint32_t(25 * D); g.ny = uint32_t(20 * D); g.nz = uint32_t(std::lround(3.14159265 * D));
+    g.nx = uint32_t(bx * D); g.ny = uint32_t(by * D); g.nz = uint32_t(std::lround(envf("WT_SPAN", 3.14159265) * D));
     g.precision = prec; g.farFieldY = true; g.farFieldZ = false;
     Solver s;
     s.create(ctx, g);
     const double Re = 3900;
-    s.flow.tau = float(0.5 + 3.0 * kU * D / Re);
+    s.flow.tau = float(0.5 + 3.0 * U0 * D / Re);
     // Smagorinsky C = 0.12 (0.06 gives the same forces within 2%; with no
     // model at all this case diverges: the regularized collision alone does
     // not damp the unresolved scales enough).
-    s.flow.smagorinsky = 0.12f;
+    s.flow.smagorinsky = float(envf("WT_CS", 0.12));
     s.flow.wale = std::getenv("WT_SGS") && std::string(std::getenv("WT_SGS")) == "wale";
-    s.flow.uIn = kU;
+    s.flow.uIn = U0;
     Geometry geo;
     geo.create(ctx);
     Body b;
     b.shape = Shape::Cylinder;
-    b.center = {10 * D, 0.5f * float(g.ny) + 0.3f, 0.f};
+    b.center = {float(up) * D, 0.5f * float(g.ny) + 0.3f, 0.f};
     b.length = D;
+    refine(geo, s, b);
     geo.apply(s, b);
     ctx.submitNow([&](VkCommandBuffer cmd) { s.reset(cmd); });
 
     // 60 convective times to settle, 60 to average (~12 shedding cycles each).
-    const uint32_t tu = uint32_t(D / kU);
-    const uint32_t warm = 60 * tu, window = 60 * tu;
-    const uint32_t cy = uint32_t(b.center.y);
+    const uint32_t tu = uint32_t(D / U0);
+    const uint32_t warm = uint32_t(tw * tu), window = uint32_t(ta * tu);
 
-    // Time- and span-averaged centre-line row: u_x and rho - 1. Only that slab
-    // of the field is copied back, one region per z.
-    const VkDeviceSize rowBytes = VkDeviceSize(g.nx) * 8;
-    gpu::Buffer rb = ctx.createBuffer(rowBytes * g.nz, 0, gpu::Mem::Readback);
-    std::vector<double> ux(g.nx, 0), rhom1(g.nx, 0);
-    int rows = 0;
-    ForceHistory h;
+    // Time- and span-averaged centre-line row of every grid: u_x and rho - 1.
+    // Only that slab of the field is copied back, one region per z.
+    struct Line {
+        const Solver* s; double x0, h; uint32_t cy;      // cell i sits at x0 + h i in outer cells
+        gpu::Buffer rb; std::vector<double> ux, rhom1;
+    };
+    std::vector<Line> lines;
+    double lx = 0, ly = 0, h = 1;
+    for (const Solver* v = &s; v; v = v->child()) {
+        const GridConfig& vg = v->grid();
+        lines.push_back({v, lx, h, uint32_t((b.center.y - ly) / h), ctx.createBuffer(VkDeviceSize(vg.nx) * vg.nz * 8, 0, gpu::Mem::Readback),
+                         std::vector<double>(vg.nx, 0), std::vector<double>(vg.nx, 0)});
+        if (!v->child()) break;
+        const auto o = v->childOrigin();
+        lx += h * o[0]; ly += h * o[1]; h *= 0.5;
+    }
+    int samples = 0;
+    ForceHistory hist;
     const uint64_t t0 = s.t;
     while (s.t - t0 < uint64_t(warm) + window) {
         s.flow.turbulence = (s.t - t0) < warm / 4 ? 0.03f : 0.f;
         const bool sample = (s.t - t0) >= warm;
         ctx.submitNow([&](VkCommandBuffer cmd) {
-            s.recordSteps(cmd, 50, sample, sample, 0);
+            s.recordSteps(cmd, uint32_t(50 / fineness()), sample, sample, 0);
             if (!sample) return;
             gpu::Context::computeBarrier(cmd);
-            std::vector<VkBufferCopy> regions(g.nz);
-            for (uint32_t z = 0; z < g.nz; ++z)
-                regions[z] = {((VkDeviceSize(z) * g.ny + cy) * g.nx) * 8, VkDeviceSize(z) * rowBytes, rowBytes};
-            vkCmdCopyBuffer(cmd, s.field().buf, rb.buf, g.nz, regions.data());
+            for (const Line& l : lines) {
+                const GridConfig& vg = l.s->grid();
+                const VkDeviceSize rowBytes = VkDeviceSize(vg.nx) * 8;
+                std::vector<VkBufferCopy> regions(vg.nz);
+                for (uint32_t z = 0; z < vg.nz; ++z)
+                    regions[z] = {((VkDeviceSize(z) * vg.ny + l.cy) * vg.nx) * 8, VkDeviceSize(z) * rowBytes, rowBytes};
+                vkCmdCopyBuffer(cmd, l.s->field().buf, l.rb.buf, vg.nz, regions.data());
+            }
         });
         if (!sample) continue;
         const auto f = s.forces(0);
-        h.t.push_back(double(s.t)); h.drag.push_back(f[0]); h.lift.push_back(f[1]);
-        vmaInvalidateAllocation(ctx.vma, rb.alloc, 0, VK_WHOLE_SIZE);
-        const uint16_t* half = static_cast<const uint16_t*>(rb.map);
-        for (uint32_t z = 0; z < g.nz; ++z)
-            for (uint32_t x = 0; x < g.nx; ++x) {
-                const uint16_t* v = half + (size_t(z) * g.nx + x) * 4;
-                rhom1[x] += glm::unpackHalf1x16(v[0]);
-                ux[x]    += glm::unpackHalf1x16(v[1]);
-            }
-        rows += int(g.nz);
+        hist.t.push_back(double(s.t)); hist.drag.push_back(f[0]); hist.lift.push_back(f[1]);
+        for (Line& l : lines) {
+            vmaInvalidateAllocation(ctx.vma, l.rb.alloc, 0, VK_WHOLE_SIZE);
+            const uint16_t* half = static_cast<const uint16_t*>(l.rb.map);
+            const GridConfig& vg = l.s->grid();
+            for (uint32_t z = 0; z < vg.nz; ++z)
+                for (uint32_t x = 0; x < vg.nx; ++x) {
+                    const uint16_t* v = half + (size_t(z) * vg.nx + x) * 4;
+                    l.rhom1[x] += glm::unpackHalf1x16(v[0]) / vg.nz;
+                    l.ux[x]    += glm::unpackHalf1x16(v[1]) / vg.nz;
+                }
+        }
+        ++samples;
     }
-    ctx.destroyBuffer(rb);
-    for (uint32_t x = 0; x < g.nx; ++x) { ux[x] /= rows; rhom1[x] /= rows; }
+    for (Line& l : lines) ctx.destroyBuffer(l.rb);
+    // Joined behind the body, each stretch from the finest grid that covers it
+    // (less the cells its ghosts and the ring under it touch).
+    const double xRear = b.center.x + 0.5 * D;
+    std::vector<double> X, ux, rhom1;
+    for (size_t k = lines.size(); k-- > 0;) {
+        const Line& l = lines[k];
+        for (size_t i = 0; i + (k ? 2 : 0) < l.ux.size(); ++i) {
+            const double x = l.x0 + l.h * double(i);
+            if (x < (X.empty() ? xRear : X.back() + 0.5 * l.h)) continue;
+            X.push_back(x); ux.push_back(l.ux[i] / samples); rhom1.push_back(l.rhom1[i] / samples);
+        }
+    }
 
     Turbulent r;
-    const double q = 0.5 * kU * kU;
-    r.m.cd = h.meanDrag() / (q * D * g.nz);   r.m.cdLit = 0.98;
-    r.m.st = h.frequency() * D / kU;          r.m.stLit = 0.208;
+    const double q = 0.5 * U0 * U0;
+    r.m.cd = hist.meanDrag() / (q * D * g.nz);   r.m.cdLit = 0.98;
+    r.m.st = hist.frequency() * D / U0;          r.m.stLit = 0.208;
     // Mean recirculation: first point behind the body where the averaged
     // centre-line velocity turns positive again.
-    const double xRear = b.center.x + 0.5 * D;
-    uint32_t x = uint32_t(std::ceil(xRear));
-    while (x < g.nx && ux[x] == 0.0) ++x;
-    while (x + 1 < g.nx && ux[x + 1] < 0) ++x;
-    if (ux[x] < 0 && x + 1 < g.nx) {
-        const double x0 = double(x) + (-ux[x] / (ux[x + 1] - ux[x]));
-        r.m.lr = (x0 - xRear) / D;
-    }
+    size_t x = 0;
+    while (x + 1 < X.size() && ux[x] == 0.0) ++x;
+    while (x + 1 < X.size() && ux[x + 1] < 0) ++x;
+    if (ux[x] < 0 && x + 1 < X.size())
+        r.m.lr = (X[x] - ux[x] / (ux[x + 1] - ux[x]) * (X[x + 1] - X[x]) - xRear) / D;
     r.m.lrLit = 1.51;
     // Base pressure: first fluid cell behind the body, against the free
     // stream two diameters inside the inlet.
-    const uint32_t xb = uint32_t(std::ceil(xRear));
-    r.cpb = ((rhom1[xb] - rhom1[uint32_t(2 * D)]) / 3.0) / q;
+    r.cpb = ((rhom1[0] - lines[0].rhom1[size_t(2 * D)] / samples) / 3.0) / q;
     geo.destroy();
     s.destroy();
     r.m.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
@@ -362,11 +412,16 @@ Turbulent cylinder3900(gpu::Context& ctx, Precision prec, float D) {
 //   WT_TCONV settle,average in convective times c/U (default 40,30)
 //   WT_FLOW  auto (default), laminar or les
 //   WT_BOX   tunnel length,height in chords (default 24,20)
+//   WT_UP    inlet to quarter chord in chords (default 8)
+//   WT_VORTEX 1: far-field vortex correction (default: on with the wall model)
 //   WT_U     inlet speed in lattice units (default 0.06, Mach 0.10)
 //   WT_DY    height of the chord line above ny/2 in cells (default 0.3; -0.5 is symmetric)
 //   WT_DUMP  PREFIX: write the final flow field near the airfoil to PREFIX_AOA.bin
 //   WT_WALL  1: law-of-the-wall model at the airfoil (FlowParams::wallModel)
 //   WT_SGS   wale: WALE instead of Smagorinsky (also for --validate turbulent)
+//   WT_MACH  compressible solver at this Mach number
+//   WT_LEVELS finer grids round the airfoil (all suites with a body); the chord
+//            given is on the finest
 // Auto is the app's policy (scaleFlow): laminar while the grid resolves the
 // Reynolds number, Smagorinsky LES above it. The default tunnel is 24 c long
 // and 20 c high with the quarter chord 8 c behind the inlet, so even at 20
@@ -385,26 +440,33 @@ void airfoilSuite(gpu::Context& ctx, Precision prec, float chord, bool& ok) {
     double tWarm = 40, tAvg = 30;
     if (!env("WT_TCONV").empty()) std::sscanf(env("WT_TCONV").c_str(), "%lf,%lf", &tWarm, &tAvg);
 
-    const float U = env("WT_U").empty() ? kU : float(std::atof(env("WT_U").c_str()));
+    float U = env("WT_U").empty() ? kU : float(std::atof(env("WT_U").c_str()));
     const float dy = env("WT_DY").empty() ? 0.3f : float(std::atof(env("WT_DY").c_str()));
     double boxL = 24, boxH = 20;
     if (!env("WT_BOX").empty()) std::sscanf(env("WT_BOX").c_str(), "%lf,%lf", &boxL, &boxH);
+    const int levels = refineLevels();
+    chord /= fineness();
     GridConfig g;
     g.nx = uint32_t(boxL * chord); g.ny = uint32_t(boxH * chord);
     g.nz = env("WT_SPAN").empty() ? 1u : uint32_t(std::max(1, std::atoi(env("WT_SPAN").c_str())));
     g.precision = prec; g.farFieldY = true; g.farFieldZ = false;
     const std::string flow = env("WT_FLOW");
-    FlowScaling fs = scaleFlow(Re, chord, U, flow == "les" ? 2 : 0);
+    g.gas = !env("WT_MACH").empty();
+    const double mach = g.gas ? std::atof(env("WT_MACH").c_str()) : 0.0;
+    const GasScaling gs = g.gas ? scaleGas(mach, Re, chord) : GasScaling{};
+    if (g.gas) U = gs.uIn;
+    FlowScaling fs = scaleFlow(Re, chord, U, flow == "les" ? 2 : 0, levels);
     if (flow == "laminar") {   // exactly this Re, no model (the app's Laminar caps Re instead)
         fs.tau = float(0.5 + 3.0 * U * chord / Re); fs.smagorinsky = 0.f; fs.reSimulated = float(Re);
     }
     const uint32_t tu = uint32_t(chord / U);
     const uint32_t warm = uint32_t(tWarm * tu), window = uint32_t(tAvg * tu);
-    std::printf("\n  NACA 0012 POLAR: Re %.4g (simulated %.4g), chord %.0f cells, %u x %u x %u (%.1fM cells)\n",
-                Re, double(fs.reSimulated), chord, g.nx, g.ny, g.nz, double(g.nx) * g.ny * g.nz / 1e6);
+    std::printf("\n  NACA 0012 POLAR: Re %.4g (simulated %.4g), chord %.0f cells, %d finer grids, outer grid %u x %u x %u (%.1fM cells)\n",
+                Re, double(fs.reSimulated), chord * fineness(), levels, g.nx, g.ny, g.nz, double(g.nx) * g.ny * g.nz / 1e6);
     std::printf("  tau %.7f, %s, settle %.0f + average %.0f c/U (%u + %u steps)\n",
                 double(fs.tau), fs.smagorinsky > 0 ? "Smagorinsky LES" : "laminar (no model)",
                 tWarm, tAvg, warm, window);
+    if (g.gas) std::printf("  compressible, Mach %.2f\n", mach);
     std::printf("  POLAR  aoa      C_L      C_D   C_L rms     St   seconds    MLUPS\n");
 
     Solver s;
@@ -414,16 +476,22 @@ void airfoilSuite(gpu::Context& ctx, Precision prec, float chord, bool& ok) {
     for (const double a : aoa) {
         const auto start = std::chrono::steady_clock::now();
         s.flow.tau = fs.tau; s.flow.smagorinsky = fs.smagorinsky; s.flow.uIn = U;
-        s.flow.wallModel = env("WT_WALL") == "1";
+        s.flow.mixLength = fs.mixLength;
+        s.flow.wallModel = env("WT_WALL") == "1" && !g.gas;
+        s.flow.nu = gs.nu; s.flow.mach = float(mach);
         s.flow.wale = env("WT_SGS") == "wale";
         Body b;
         b.shape = Shape::Wing;
-        b.center = {8.f * chord, 0.5f * float(g.ny) + dy, 0.f};
+        b.center = {(env("WT_UP").empty() ? 8.f : float(std::atof(env("WT_UP").c_str()))) * chord, 0.5f * float(g.ny) + dy, 0.f};
         b.length = chord;
         b.pitch = float(a);
+        // Off without the wall model: the Re 1000 runs are compared with OpenFOAM in the same box.
+        const bool vortex = env("WT_VORTEX").empty() ? s.flow.wallModel : env("WT_VORTEX") == "1";
+        s.flow.vortexX = b.center.x; s.flow.vortexY = b.center.y; s.flow.circulation = 0.f;
+        refine(geo, s, b);
         geo.apply(s, b);
         ctx.submitNow([&](VkCommandBuffer cmd) { s.reset(cmd); });
-        const ForceHistory h = run(ctx, s, warm, window, 50, warm / 4.f);
+        const ForceHistory h = run(ctx, s, warm, window, uint32_t(std::max(50 / fineness(), 5.f)), warm / 4.f, vortex ? float(g.nz) : 0.f);
         const double q = 0.5 * U * U * chord * g.nz;
         double cl = 0, rms = 0;
         for (double l : h.lift) cl += l;
@@ -432,7 +500,7 @@ void airfoilSuite(gpu::Context& ctx, Precision prec, float chord, bool& ok) {
         rms = std::sqrt(rms / double(h.lift.size()));
         const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
         std::printf("  POLAR %5.1f  %7.4f  %7.4f  %7.4f  %5.3f  %8.1f  %7.0f\n", a, cl / q, h.meanDrag() / q,
-                    rms / q, h.frequency() * chord / U, sec, double(s.cells()) * double(s.t) / sec / 1e6);
+                    rms / q, h.frequency() * chord / U, sec, double(s.updatesPerStep()) * double(s.t) / sec / 1e6);
         std::fflush(stdout);
         if (!env("WT_DUMP").empty()) {
             char name[32]; std::snprintf(name, sizeof name, "_%04.1f.bin", a);
@@ -476,7 +544,7 @@ void uploadSdf(gpu::Context& ctx, Solver& s, const std::function<double(double, 
 void advance(gpu::Context& ctx, Solver& s, uint32_t steps) {
     // At most ~0.5 s of GPU work per submission: Windows resets a GPU that
     // stays busy on one submission for a few seconds.
-    const uint32_t chunk = uint32_t(std::clamp<uint64_t>(4'000'000'000ull / s.cells(), 1, 2000));
+    const uint32_t chunk = uint32_t(std::clamp<uint64_t>(4'000'000'000ull / s.updatesPerStep(), 1, 2000));
     for (uint32_t done = 0; done < steps; done += chunk)
         ctx.submitNow([&](VkCommandBuffer cmd) { s.recordSteps(cmd, std::min(chunk, steps - done), false, false); });
 }
@@ -619,6 +687,93 @@ Laminar shearWave(gpu::Context& ctx, double tau, double U) {
     s.destroy();
     r.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     return r;
+}
+
+// Taylor-Green vortices carried along by a uniform stream, periodic: an exact
+// Navier-Stokes solution that crosses the edges of the finer grids. Returns the
+// r.m.s. velocity error over all cells in units of the vortex speed, and the
+// change in mean density. n: cells of the outer grid across; U shrinks as 1/n
+// at fixed tau, so the Reynolds number stays and the error should fall as 1/n^2.
+struct Vortex { double error = 0, mass = 0, seconds = 0; };
+Vortex taylorGreen(gpu::Context& ctx, uint32_t n, int levels) {
+    const auto start = std::chrono::steady_clock::now();
+    GridConfig g;
+    g.nx = n; g.ny = n; g.nz = 1; g.precision = Precision::FP32;
+    g.farFieldY = false; g.farFieldZ = false; g.periodicX = true;
+    Solver s;
+    s.create(ctx, g);
+    const double tau = 0.8, nu = (tau - 0.5) / 3, k = 2 * 3.14159265358979 / n;
+    const double A = 0.04 * 64 / n, Ux = 0.5 * A, Uy = 0.3 * A;
+    s.flow.tau = float(tau); s.flow.uIn = 0.f; s.flow.smagorinsky = 0.f;
+    if (levels) {
+        const float a = 0.4f * n, b = 0.45f * n;
+        if (!s.refineAround({a, a, 0}, {b, b, 0}, 1.f, levels, {0, 0, 0})) throw std::runtime_error("box does not fit");
+    }
+    ctx.submitNow([&](VkCommandBuffer cmd) { s.applyGeometry(cmd); s.reset(cmd); });
+    auto exact = [&](double x, double y, double t, double& rho, cpu::Vec3d& u) {
+        const double d = std::exp(-2 * nu * k * k * t), X = k * (x - Ux * t), Y = k * (y - Uy * t);
+        u = {Ux + A * d * std::sin(X) * std::cos(Y), Uy - A * d * std::cos(X) * std::sin(Y), 0};
+        rho = 1 + 3 * 0.25 * A * A * d * d * (std::cos(2 * X) + std::cos(2 * Y));
+    };
+    // Visits every grid with the map from its cells to the outer grid's.
+    auto each = [&](auto&& self, Solver& v, double scale, double ox, double oy, const auto& fn) -> void {
+        fn(v, scale, ox, oy);
+        if (Solver* c = v.child()) {
+            const auto o = v.childOrigin();
+            self(self, *c, 0.5 * scale, ox + scale * o[0], oy + scale * o[1], fn);
+        }
+    };
+    each(each, s, 1.0, 0.0, 0.0, [&](Solver& v, double h, double ox, double oy) {
+        uploadState(ctx, v, [&](uint32_t x, uint32_t y, uint32_t, double& rho, cpu::Vec3d& u) {
+            exact(ox + h * x, oy + h * y, 0, rho, u);
+        });
+    });
+    ctx.submitNow([&](VkCommandBuffer cmd) { s.primeChild(cmd); });
+    const uint32_t steps = uint32_t(0.35 / (nu * k * k));     // the speed halves
+    advance(ctx, s, steps);
+    Vortex r;
+    double e2 = 0, rhoMean = 0; size_t cnt = 0;
+    each(each, s, 1.0, 0.0, 0.0, [&](Solver& v, double h, double ox, double oy) {
+        std::vector<float> f;
+        v.probeAll(f);
+        const auto& vg = v.grid();
+        for (uint32_t y = 0; y < vg.ny; ++y)
+            for (uint32_t x = 0; x < vg.nx; ++x) {
+                if (h < 1 && (x < 2 || y < 2 || x + 2 >= vg.nx || y + 2 >= vg.ny)) continue;
+                double rho; cpu::Vec3d u;
+                exact(ox + h * x, oy + h * y, steps, rho, u);
+                const float* p = &f[4 * (size_t(y) * vg.nx + x)];
+                e2 += h * h * ((p[1] - u.x) * (p[1] - u.x) + (p[2] - u.y) * (p[2] - u.y));
+                if (h == 1) { rhoMean += p[0] - 1.0; ++cnt; }
+            }
+    });
+    r.error = std::sqrt(e2 / double(cnt)) / A;
+    r.mass = rhoMean / double(cnt) / (3 * A * A);     // in units of rho u^2
+    s.destroy();
+    r.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    return r;
+}
+
+// Finer grids round the body: exact flow through their edges.
+void refineSuite(gpu::Context& ctx, bool& ok) {
+    std::printf("\n  REFINEMENT: Taylor-Green vortices carried through the edges of the finer grids, FP32\n");
+    std::printf("  outer grid   levels   velocity error   order   mean pressure drift / rho u^2\n");
+    double coarse[3] = {};
+    for (const int levels : {0, 1, 2}) {
+        double prev = 0;
+        for (int i = 0; i < 3; ++i) {
+            const uint32_t n = 56u << i;
+            const Vortex v = taylorGreen(ctx, n, levels);
+            const double order = i ? std::log2(prev / v.error) : 0;
+            if (levels == 0) coarse[i] = v.error;
+            // Second order, and no worse than the outer grid alone.
+            const bool pass = (i == 0 || order > 1.7) && v.error < 1.3 * coarse[i] && std::abs(v.mass) < 0.02;
+            ok = ok && pass;
+            std::printf("  %4u^2       %d        %.3e        %4.2f    %+.4f    %s  %.0f s\n", n, levels, v.error, order, v.mass,
+                        pass ? "PASS" : "FAIL", v.seconds);
+            prev = v.error;
+        }
+    }
 }
 
 // Stokes' first problem (Rayleigh): fluid moving at U along a wall that is
@@ -845,37 +1000,48 @@ void stabilitySuite(gpu::Context& ctx, Precision prec, bool& ok) {
     struct Case { int model; double U; float u; };
     const Case cases[] = {{0, 1, 0.1f}, {0, 5, 0.1f}, {0, 30, 0.1f}, {0, 300, 0.1f},
                           {1, 1, 0.1f}, {1, 5, 0.1f}, {1, 30, 0.1f}, {1, 300, 0.1f},
-                          {0, 300, 0.15f}, {1, 300, 0.15f}};
+                          {0, 300, 0.15f}, {1, 300, 0.15f},
+                          {2, 120, 0}, {2, 340, 0}, {2, 680, 0}, {2, 1700, 0}};    // 2: compressible, Mach 0.35 to 5
     for (Body b : bodies) {
         for (const Case& c : cases) {
             GridConfig g;
             g.nx = 384; g.ny = 192; g.nz = 192; g.precision = prec;
+            g.gas = c.model == 2;
             Solver s;
             s.create(ctx, g);
             const double re = c.U * 1.0 / nu;
-            const FlowScaling sc = scaleFlow(re, D, c.u, c.model);
+            const FlowScaling sc = scaleFlow(re, D, g.gas ? 0.1f : c.u, g.gas ? 0 : c.model);
             s.flow.uIn = c.u;
             s.flow.tau = sc.tau;
             s.flow.smagorinsky = sc.smagorinsky;
+            float limit = 0.39f;
+            if (g.gas) {
+                const double M = c.U / properties(Ambient{}).sound;
+                const GasScaling gs = scaleGas(M, re, D);
+                s.flow.uIn = gs.uIn; s.flow.nu = gs.nu; s.flow.mach = float(M);
+                limit = 1.5f * gs.uIn * float(std::sqrt(1 + 5 / (M * M)));    // as in App::collectResults
+            }
+            const float u = s.flow.uIn;
             b.center = {0.3f * 384, 96.25f, 96.25f};
             b.length = D;
             geo.apply(s, b);
             ctx.submitNow([&](VkCommandBuffer cmd) { s.reset(cmd); });
             float worst = 0; double cd = 0; uint64_t blew = 0;
-            while (s.t < steps && !blew) {
+            while (s.t < (g.gas ? steps / 2 : steps) && !blew) {
                 ctx.submitNow([&](VkCommandBuffer cmd) { s.recordSteps(cmd, 500, true, true); s.recordStats(cmd); });
                 const Stats st = s.stats();
                 const auto f = s.forces();
-                cd = f[0] / (0.5 * c.u * c.u * std::max<uint32_t>(geo.frontalCells(), 1));
-                worst = std::max(worst, st.maxU / c.u);
-                if (!std::isfinite(st.maxU) || !std::isfinite(cd) || st.maxU > 0.39f) blew = s.t;
+                cd = f[0] / (0.5 * u * u * std::max(geo.frontalCells(), 1.0));
+                worst = std::max(worst, st.maxU / u);
+                if (!std::isfinite(st.maxU) || !std::isfinite(cd) || st.maxU > limit) blew = s.t;
             }
             ok = ok && !blew;
             char res[32];
             if (blew) std::snprintf(res, sizeof res, "DIVERGED by %llu", (unsigned long long)blew);
             else      std::snprintf(res, sizeof res, "ok");
             std::printf("  %-15s %-8s %5.0f  %.2f  %-9.3g %-9.3g %.7f %6.3f  %5.2f   %s\n", shapeName(b.shape),
-                        c.model == 0 ? "auto" : "laminar", c.U, c.u, re, sc.reSimulated, s.flow.tau, cd, worst, res);
+                        c.model == 0 ? "auto" : c.model == 1 ? "laminar" : "gas", c.U, u, re, g.gas ? re : double(sc.reSimulated),
+                        g.gas ? 0.5f + 3 * s.flow.nu : s.flow.tau, cd, worst, res);
             s.destroy();
         }
     }
@@ -939,6 +1105,8 @@ void carSuite(gpu::Context& ctx, Precision prec, const std::string& mesh, float 
     Geometry geo;
     geo.create(ctx);
     geo.setMesh(std::move(tris), rep.watertight());
+    const int levels = refineLevels();
+    cells /= fineness();             // from here on: outer grid
     Body b;
     b.shape = Shape::Mesh;
     b.length = cells;
@@ -964,21 +1132,31 @@ void carSuite(gpu::Context& ctx, Precision prec, const std::string& mesh, float 
     s.create(ctx, g);
     s.flow.uIn = float(u);
     s.flow.ground = true;
+    if (const char* v = std::getenv("WT_WALL")) s.flow.wallModel = v[0] == '1';
+    refine(geo, s, b);
     geo.apply(s, b);
+    // The grid at the body, and the body on it.
+    const Solver& near = s.finest();
+    const GridConfig& ng = near.grid();
+    const auto nc = s.toFinest({b.center.x, b.center.y, b.center.z});
+    const double nCells = cells * fineness(), ndx = L / nCells;
+    for (const Solver* v = s.child(); v; v = v->child())
+        std::printf("  finer grid %u x %u x %u (%.0fM cells)\n", v->grid().nx, v->grid().ny, v->grid().nz, double(v->cells()) / 1e6);
+    if (levels) std::printf("  %.1f mm cells at the car\n", 1e3 * ndx);
     const double frontal = geo.frontalCells() * dx * dx;
     std::printf("  frontal area %.2f m^2 (as voxelized), blockage %.1f%%\n", frontal,
                 100.0 * geo.frontalCells() / (double(g.ny) * g.nz));
     {
         // Air gap under the car on its centre line, as voxelized: the floor
         // only works if air can get under it.
-        std::vector<uint8_t> fl(s.cells());
-        ctx.download(s.flags(), fl.data(), fl.size());
+        std::vector<uint8_t> fl(near.cells());
+        ctx.download(near.flags(), fl.data(), fl.size());
         std::printf("  air gap under the centre line (road to bodywork), as voxelized:");
         for (const float f : {0.2f, 0.35f, 0.5f, 0.65f, 0.8f}) {
-            const uint32_t x = uint32_t(b.center.x + (f - 0.5f) * e.x * cells), z = uint32_t(b.center.z);
+            const uint32_t x = uint32_t(nc[0] + (f - 0.5f) * e.x * nCells), z = uint32_t(nc[2]);
             uint32_t y = 1;
-            while (y < g.ny && !(fl[(size_t(z) * g.ny + y) * g.nx + x] & 1u)) ++y;
-            std::printf("  %.0f mm", y >= g.ny ? -1.0 : (y - 0.5) * dx * 1e3);
+            while (y < ng.ny && !(fl[(size_t(z) * ng.ny + y) * ng.nx + x] & 1u)) ++y;
+            std::printf("  %.0f mm", y >= ng.ny ? -1.0 : (y - 0.5) * ndx * 1e3);
         }
         std::printf("\n  (nose to tail at 20, 35, 50, 65, 80%% of the length; -1 = open to the sky)\n");
         // Underside map: height of the lowest bodywork above the road, mm,
@@ -988,14 +1166,14 @@ void carSuite(gpu::Context& ctx, Precision prec, const std::string& mesh, float 
         std::printf("  underside height (mm) across the width, left to right:\n");
         for (int r = 0; r <= 20; ++r) {
             const float f = r / 20.f;
-            const uint32_t x = std::min(g.nx - 1, uint32_t(b.center.x + (f - 0.5f) * e.x * cells));
+            const uint32_t x = std::min(ng.nx - 1, uint32_t(nc[0] + (f - 0.5f) * e.x * nCells));
             std::printf("  %3.0f%%  ", 100 * f);
             for (int c = -6; c <= 6; ++c) {
-                const uint32_t z = uint32_t(b.center.z + c / 6.f * 0.5f * e.z * cells);
+                const uint32_t z = uint32_t(nc[2] + c / 6.f * 0.5f * e.z * nCells);
                 uint32_t y = 1;
-                while (y < g.ny / 2 && !(fl[(size_t(z) * g.ny + y) * g.nx + x] & 1u)) ++y;
-                if (y >= g.ny / 2) std::printf("    .");
-                else std::printf(" %4.0f", (y - 0.5) * dx * 1e3);
+                while (y < ng.ny / 2 && !(fl[(size_t(z) * ng.ny + y) * ng.nx + x] & 1u)) ++y;
+                if (y >= ng.ny / 2) std::printf("    .");
+                else std::printf(" %4.0f", (y - 0.5) * ndx * 1e3);
             }
             std::printf("\n");
         }
@@ -1008,13 +1186,14 @@ void carSuite(gpu::Context& ctx, Precision prec, const std::string& mesh, float 
     for (const double U : speeds) {
         const auto start = std::chrono::steady_clock::now();
         const double re = U * L / air.nu;
-        const FlowScaling sc = scaleFlow(re, cells, float(u), 0);
+        const FlowScaling sc = scaleFlow(re, cells, float(u), 0, levels);
         s.flow.tau = sc.tau;
         s.flow.smagorinsky = sc.smagorinsky;
+        s.flow.mixLength = sc.mixLength;
         ctx.submitNow([&](VkCommandBuffer cmd) { s.reset(cmd); });
         // 4 car lengths of flow to develop, then average over 3.
         const uint32_t warm = uint32_t(4.0 * cells / u), window = uint32_t(3.0 * cells / u);
-        const uint32_t every = uint32_t(std::clamp<uint64_t>(4'000'000'000ull / s.cells(), 10, 100));  // see advance()
+        const uint32_t every = uint32_t(std::clamp<uint64_t>(4'000'000'000ull / s.updatesPerStep(), levels ? 2 : 10, 100));  // see advance()
         const ForceHistory h = run(ctx, s, warm, window, every, 0.f);
         if (std::getenv("WT_CAR_DEBUG")) {   // where the fastest cell is, and what surrounds it
             std::vector<float> rhoU;
@@ -1062,31 +1241,31 @@ void carSuite(gpu::Context& ctx, Precision prec, const std::string& mesh, float 
                     100.0 * std::abs(a - c) / std::max(std::abs(fy), 1e-12),
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
     }
-    if (double(s.cells()) * (bytesPerCell(prec) + 16) < 0.9 * double(ctx.vramBytes)) {   // probe needs 16 B/cell
+    if (double(s.totalCells()) * bytesPerCell(prec) + double(near.cells()) * 16 < 0.9 * double(ctx.vramBytes)) {   // probe needs 16 B/cell
         // Where the lift comes from (last speed): the pressure part of the
         // momentum exchange, sum of 2 w_q c_q (rho - 1) over the links from
         // fluid into the car, binned by position along it and split into
         // the car's lower surfaces (links pointing up into it: floor, wing
         // undersides) and upper ones. Averaged over 5 snapshots.
-        std::vector<uint8_t> fl(s.cells());
-        ctx.download(s.flags(), fl.data(), fl.size());
+        std::vector<uint8_t> fl(near.cells());
+        ctx.download(near.flags(), fl.data(), fl.size());
         const int bins = 10;
         std::vector<double> lower(bins + 2, 0.0), upper(bins + 2, 0.0);
-        const double x0 = b.center.x - 0.5 * e.x * cells, len = e.x * cells;
+        const double x0 = nc[0] - 0.5 * e.x * nCells, len = e.x * nCells;
         std::vector<float> rhoU;
         for (int snap = 0; snap < 5; ++snap) {
             advance(ctx, s, uint32_t(0.2 * cells / u));
-            s.probe(rhoU);
-            for (uint32_t z = 1; z + 1 < g.nz; ++z)
-                for (uint32_t y = 1; y + 1 < g.ny; ++y)
-                    for (uint32_t x = 1; x + 1 < g.nx; ++x) {
-                        const size_t n = (size_t(z) * g.ny + y) * g.nx + x;
+            s.finest().probe(rhoU);
+            for (uint32_t z = 1; z + 1 < ng.nz; ++z)
+                for (uint32_t y = 1; y + 1 < ng.ny; ++y)
+                    for (uint32_t x = 1; x + 1 < ng.nx; ++x) {
+                        const size_t n = (size_t(z) * ng.ny + y) * ng.nx + x;
                         if (fl[n] & 1u) continue;
                         const double p = rhoU[4 * n] - 1.0;
                         for (int q = 1; q < 19; ++q) {
                             const int cx = cpu::CX[q], cy = cpu::CY[q], cz = cpu::CZ[q];
                             if (cy == 0 || (y == 1 && cy < 0)) continue;      // no vertical part, or the road
-                            const size_t m = (size_t(int(z) + cz) * g.ny + size_t(int(y) + cy)) * g.nx + size_t(int(x) + cx);
+                            const size_t m = (size_t(int(z) + cz) * ng.ny + size_t(int(y) + cy)) * ng.nx + size_t(int(x) + cx);
                             if (!(fl[m] & 1u)) continue;
                             const double f = 2.0 * cpu::WQ[q] * cy * p / 5.0;   // / 5 snapshots
                             const int k = std::clamp(int(std::floor((x - x0) / len * bins)) + 1, 0, bins + 1);
@@ -1094,7 +1273,7 @@ void carSuite(gpu::Context& ctx, Precision prec, const std::string& mesh, float 
                         }
                     }
         }
-        const double toArea = dx * dx / (0.5 * u * u);
+        const double toArea = ndx * ndx / (0.5 * u * u);
         std::printf("\n  Lift by position (C_L A, m^2; negative = downforce), pressure part only:\n"
                     "  nose to tail     lower surfaces   upper surfaces   net\n");
         double tl = 0, tu = 0;
@@ -1120,15 +1299,18 @@ int runValidation(gpu::Context& ctx, Precision prec, const std::string& suite, f
     const bool doBluff     = suite == "standard" || suite == "bluff" || suite == "all";
     const bool doTurbulent = suite == "turbulent" || suite == "all";
     // An unknown name would otherwise run nothing and report success.
-    const char* known[] = {"standard", "laminar", "bluff", "turbulent", "stability", "airfoil", "car", "all"};
+    const char* known[] = {"standard", "laminar", "refine", "bluff", "turbulent", "stability", "airfoil", "car", "gas", "gasbodies", "all"};
     if (std::none_of(std::begin(known), std::end(known), [&](const char* k) { return suite == k; })) {
-        std::fprintf(stderr, "unknown validation suite '%s' (standard, laminar, bluff, turbulent, stability, "
-                             "airfoil, car, all)\n", suite.c_str());
+        std::fprintf(stderr, "unknown validation suite '%s' (standard, laminar, refine, bluff, turbulent, stability, "
+                             "airfoil, car, gas, gasbodies, all)\n", suite.c_str());
         return 2;
     }
     bool ok = true;
     std::printf("\nCFD validation (%s suite), %s storage\n", suite.c_str(), precisionName(prec));
     if (doLaminar) laminarSuite(ctx, prec, ok);
+    if (suite == "refine" || suite == "standard" || suite == "all") refineSuite(ctx, ok);
+    if (suite == "gas" || suite == "standard" || suite == "all") gasSuite(ctx, ok);
+    if (suite == "gasbodies" || suite == "all") gasBodies(ctx, ok, diameter > 0 && suite == "gasbodies" ? diameter : 48.f);
     if (suite == "stability" || suite == "all") stabilitySuite(ctx, prec, ok);
     if (suite == "airfoil") airfoilSuite(ctx, prec, diameter > 0 ? diameter : 128.f, ok);
     if (suite == "car") carSuite(ctx, prec, mesh, diameter > 0 ? diameter : 280.f, speed, ok);

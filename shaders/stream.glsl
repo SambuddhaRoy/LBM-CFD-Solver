@@ -16,10 +16,19 @@ bool isSolid(uint idx) { return (uint(flags[idx]) & FLAG_SOLID) != 0u; }
 // sits, from the signed distance at both ends. 1/2 is halfway bounce-back.
 // Recomputed where needed rather than cached: wall cells are rare, and a
 // per-direction cache would cost every cell 19 registers.
-float linkQ(uint n, uint s) {
+//
+// Where the body is about a cell thick (a wing's tail) the solid cell's distance
+// is to the nearer surface, perhaps the far one, which put this wall up to 0.3
+// cells off and bent the tail like a flap. The distance then rises faster
+// between n and `o`, the cell opposite s, than it falls towards s; that outer
+// slope is the right one. A curved surface alone differs by less than SDF_KINK.
+const float SDF_KINK = 0.25;
+float linkQ(uint n, uint s, uint o) {
     if (pc.bouzidi == 0.0) return 0.5;
     const float phiF = float(sdf[n]);
-    const float d = phiF - float(sdf[s]);
+    float d = phiF - float(sdf[s]);
+    const float dOut = float(sdf[o]) - phiF;
+    if (dOut - d > SDF_KINK) d = dOut;
     return d > 1e-6 ? clamp(phiF / d, 0.0, 1.0) : 0.5;
 }
 
@@ -69,7 +78,7 @@ void addPop(inout Moments m, uint q, float f) {
 //      there from Spalding's law of the wall;
 //   2. takes the law-of-the-wall velocity u_c at the reference distance
 //      y = WM_REF, and the log-layer eddy viscosity nu_eff = nu0 + kappa u_tau y D^2 (van Driest
-//      damping D), floored at tau = 0.52, as its relaxation time;
+//      damping D), floored at tau = 0.53, as its relaxation time;
 //   3. bounces back off a wall sliding at u_s = u_c - u_tau^2 y / nu_eff, so
 //      that nu_eff carries the wall stress u_tau^2 across the gap y once the
 //      cell moves at u_c.
@@ -80,8 +89,11 @@ void addPop(inout Moments m, uint q, float f) {
 //     wall. Sampled further out and filtered, the wall is an ordinary moving
 //     wall like the road.
 //   - At tau ~ 1/2 the wall cell still rings; at 128 cells per chord
-//     tau >= 0.515 was stable, 0.51 was not (0.52 also at 256). The floor
-//     stiffens the cell's coupling to the flow above.
+//     tau >= 0.515 was stable, 0.51 was not. At 256, 0.52 still rang at the
+//     suction peak for some grid positions and tripped separation at 10 deg;
+//     0.53 did not at any of seven positions. The floor stiffens the cell's
+//     coupling to the flow above.
+//   - Cells barely inside the body must not count as solid (classify.comp).
 //   - The slip must run along the true tangent t (see below).
 //   - y must be the same for every wall cell. With each cell's own distance,
 //     cells at the staircase steps (y ~ 0) slide far slower than those on the
@@ -89,9 +101,10 @@ void addPop(inout Moments m, uint q, float f) {
 //     the airfoil swallows fluid: 0.0064 U c at 256 cells per chord, which reads
 //     as 2 x 0.0064 = 0.013 of extra C_D at zero incidence.
 //   - What net flux remains is measured each batch and taken back evenly over
-//     all wall links (wallLeak, leak.comp).
-//   C_D at 0 deg, 256 cells: 0.0200 without the last two, 0.0107 with zero net
-//   flux only, 0.0071 with both; measured 0.0081, k-omega SST 0.0070.
+//     the links that slide (wallLeak, leak.comp). Over all links, air sealed
+//     inside a car model gained mass without end.
+//   - Above the wall cells the flow needs a real mixing length (step.comp).
+//   C_D at 0 deg, 256 cells: 0.0083; measured 0.0081, k-omega SST 0.0070.
 //
 // The model is for high Reynolds numbers (FlowParams::wallModel, off by
 // default): below y+ ~ 5 u_s = 0, but the tau floor still applies.
@@ -134,7 +147,7 @@ float uPlusFromR(float R) {
 
 // Bouzidi weight of the slip term on the link along c_q (wall cell n - c_q).
 float slipScale(const Nbr b, uint q) {
-    const float s = linkQ(b.n, nb(b, (q & 1u) != 0u ? q + 1u : q - 1u));
+    const float s = linkQ(b.n, nb(b, (q & 1u) != 0u ? q + 1u : q - 1u), nb(b, q));
     return s >= 0.5 ? 0.5 / s : 1.0;
 }
 
@@ -155,25 +168,60 @@ vec3 nearVelocity(ivec3 c) {
     return ws > 0.0 ? u / ws : vec3(0.0);
 }
 
+// Signed distance between cells, trilinear.
+float sdfAt(vec3 x) {
+    const vec3 f = clamp(floor(x), vec3(0.0), vec3(pc.Nx, pc.Ny, pc.Nz) - 1.0);
+    const vec3 w = clamp(x - f, 0.0, 1.0);
+    const uvec3 hi = uvec3(pc.Nx, pc.Ny, pc.Nz) - 1u;
+    float s = 0.0;
+    for (uint k = 0u; k < 8u; ++k) {
+        const uvec3 o = uvec3(k & 1u, (k >> 1u) & 1u, k >> 2u), q = min(uvec3(f) + o, hi);
+        const vec3 a = mix(1.0 - w, w, vec3(o));
+        s += a.x * a.y * a.z * float(sdf[(q.z * pc.Ny + q.y) * pc.Nx + q.x]);
+    }
+    return s;
+}
+
 void wallModel(const Nbr b, uint links, inout Moments m, inout vec3 fin) {
     if (links == 0u) return;
     const float y = WM_REF;
-    vec3 nrm = vec3(float(sdf[nb(b, 1u)]) - float(sdf[nb(b, 2u)]),
-                    float(sdf[nb(b, 3u)]) - float(sdf[nb(b, 4u)]),
-                    float(sdf[nb(b, 5u)]) - float(sdf[nb(b, 6u)]));
+    vec3 nrm;
+    const float phi = float(sdf[b.n]);
+    [[unroll]] for (uint a = 0u; a < 3u; ++a) {
+        const float dp = float(sdf[nb(b, 2u*a + 1u)]) - phi, dm = float(sdf[nb(b, 2u*a + 2u)]) - phi;
+        nrm[a] = dp - dm;
+        if (dp + dm > SDF_KINK) nrm[a] = dp > dm ? 2.0 * dp : -2.0 * dm;   // thin body: see linkQ
+    }
     if (dot(nrm, nrm) < 1e-12) return;
     nrm = normalize(nrm);
-    const ivec3 cp = ivec3(round(vec3(coords(b.n)) + WM_PROBE * nrm));
+    const ivec3 cp = clamp(ivec3(round(vec3(coords(b.n)) + WM_PROBE * nrm)), ivec3(0), ivec3(pc.Nx, pc.Ny, pc.Nz) - 1);
     const vec3 uo = nearVelocity(cp);
     const float yo = float(sdf[(uint(cp.z) * pc.Ny + uint(cp.y)) * pc.Nx + uint(cp.x)]);
+    // In a gap between two walls the sample lands near or inside the other one
+    // and says nothing about this one: plain no-slip there, as in one-cell slots
+    // (walls at both ends of a link) and in the corner between body and road
+    // (streamIn). With the slip on, the car model on its road diverged.
+    const uint PAIRS = 0x2AAAAu;
+    const bool nearRoad = (pc.faces & 8u) != 0u && cp.y < 4;      // the road is not in the distance field
+    if (nearRoad || yo < phi + 1.0 || (links & (links >> 1u) & PAIRS) != 0u) { m.tauw = 0.53; return; }
     const vec3 ut = uo - dot(uo, nrm) * nrm;
-    const float U = length(ut);
+    float U = length(ut);
     // Only where the flow runs along the wall: at a trailing edge (normal
     // downstream) a 'tangential' slip would push the flow round the edge and
     // undo the Kutta condition; at stagnation points there is no shear anyway.
-    if (U < 1e-7 || U < abs(dot(uo, nrm))) return;
+    if (U < 1e-7) return;
+    // Faded, not switched: a cell near the limit flipped every other step, and
+    // the leak and force sums, taken every few dozen steps, saw one half of the
+    // flip (C_D between -0.013 and 0.034 instead of 0.010 at 0 deg, 128 cells).
+    const float fade = clamp(2.0 * (1.0 - abs(dot(uo, nrm)) / U), 0.0, 1.0);
     const vec3 t = ut / U;
 
+    // Round a bend the flow is fastest at the surface: outside the boundary
+    // layer u (R + y) is constant. At a wing's nose, 2 to 4 cells in radius, the
+    // speed sampled at yo is far below the one at the wall, and the slip taken
+    // from it held the flow back: half the excess drag at 10 deg.
+    const float kap = clamp((sdfAt(vec3(cp) + 1.5 * t) + sdfAt(vec3(cp) - 1.5 * t) - 2.0 * yo) / 2.25, -0.5, 0.5);
+    U *= clamp(1.0 / (1.0 - kap * max(yo - y, 0.0)), 0.5, 2.5);
     const float nu0 = (pc.tau0 - 0.5) / 3.0;
     const float utau = U / uPlusFromR(max(yo, y) * U / nu0);
     const float ypc = y * utau / nu0;
@@ -182,11 +230,11 @@ void wallModel(const Nbr b, uint links, inout Moments m, inout vec3 fin) {
     const float nue = nu0 + KAPPA * utau * y * damp * damp;
     // Floored like the row above the road (step.comp): at tau ~ 1/2 the wall
     // cell rings. u_s below uses the floored value, so the stress is unchanged.
-    m.tauw = max(0.5 + 3.0 * nue, 0.52);
+    m.tauw = max(0.5 + 3.0 * nue, 0.53);
 
     // Slip: the wall moves at u_s so that the cell's viscosity carries u_tau^2
     // across the gap y once the cell moves at u_c.
-    const float us = clamp(uc - utau * utau * y * 3.0 / (m.tauw - 0.5), 0.0, uc);
+    const float us = fade * clamp(uc - utau * utau * y * 3.0 / (m.tauw - 0.5), 0.0, uc);
     // Moving-wall terms 6 w_q rho c_q.u_s (scaled 1/2q where Bouzidi puts the
     // wall beyond halfway), added to the moments after streaming. On a
     // staircase they do not sum to zero: each step gains mass at one corner
@@ -199,10 +247,11 @@ void wallModel(const Nbr b, uint links, inout Moments m, inout vec3 fin) {
     [[unroll]] for (uint q = 1u; q < 19u; ++q)
         if ((links & (1u << q)) != 0u) {
             const vec3 c = vec3(C[q]);
-            const float df = 6.0 * slipScale(b, q) * W[q] * rho * us * dot(c, t);
+            const float df = W[q] * (6.0 * slipScale(b, q) * rho * us * dot(c, t) + wallLeak);
             addPop(m, q, df);
             fin -= c * df;
             exNet += df;
+            exWeight += W[q];
         }
 }
 
@@ -244,10 +293,10 @@ Moments streamIn(const Nbr b, bool odd, uint solid, bool road, inout vec3 fin) {
         if (sm != sp && pc.bouzidi != 0.0 && !rA && !rC) {
             const float a0 = a, c0 = c;
             if (sp) {
-                const float q = linkQ(b.n, nb(b, i));
+                const float q = linkQ(b.n, nb(b, i), nb(b, i + 1u));
                 if (q < 0.5) c = 2.0*q*c0 + (1.0 - 2.0*q)*a0;
             } else {
-                const float q = linkQ(b.n, nb(b, i + 1u));
+                const float q = linkQ(b.n, nb(b, i + 1u), nb(b, i));
                 if (q < 0.5) a = 2.0*q*a0 + (1.0 - 2.0*q)*c0;
             }
         }
@@ -261,13 +310,11 @@ Moments streamIn(const Nbr b, bool odd, uint solid, bool road, inout vec3 fin) {
         // tonnes of downforce.
         if (rA) a += 6.0 * W[i] * dot(vec3(C[i]), pc.uin.xyz);
         if (rC) c += 6.0 * W[i] * dot(vec3(C[i + 1u]), pc.uin.xyz);
-        if (sm && !rA) { a += W[i] * wallLeak; fin -= vec3(C[i])      * a; exNet += a; exWeight += W[i]; }
-        if (sp && !rC) { c += W[i] * wallLeak; fin -= vec3(C[i + 1u]) * c; exNet += c; exWeight += W[i]; }
+        if (sm && !rA) { fin -= vec3(C[i])      * a; exNet += a; }
+        if (sp && !rC) { fin -= vec3(C[i + 1u]) * c; exNet += c; }
         addPop(m, i, a);
         addPop(m, i + 1u, c);
     }
-    // Links into the road keep their own moving-wall term.
-    const uint ROAD_UP = (1u << 3) | (1u << 7) | (1u << 11) | (1u << 14) | (1u << 17);
-    if (solid != 0u && pc.wallModel != 0u) wallModel(b, road ? solid & ~ROAD_UP : solid, m, fin);
+    if (solid != 0u && !road && pc.wallModel != 0u) wallModel(b, solid, m, fin);
     return m;
 }

@@ -3,10 +3,10 @@
 // fluid.hpp — physical properties of the working fluid from its temperature
 // and pressure.
 //
-// The solver is isothermal and incompressible in the low-Mach sense: ambient
-// temperature and pressure enter through the fluid's density, viscosity and
-// speed of sound, which set the Reynolds and Mach numbers and every
-// dimensional output. Heat transfer is not simulated.
+// Both solvers work in dimensionless numbers: ambient temperature and pressure
+// enter through the fluid's density, viscosity and speed of sound, which set the
+// Reynolds and Mach numbers and every dimensional output. The lattice Boltzmann
+// solver is isothermal; the compressible one carries heat (gas.comp).
 //
 //   Air, CO2  ideal gas, rho = p / (R T); viscosity from Sutherland's law
 //             (pressure-independent for a dilute gas); c = sqrt(gamma R T)

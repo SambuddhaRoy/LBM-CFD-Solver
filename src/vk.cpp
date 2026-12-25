@@ -157,8 +157,8 @@ void Context::init(GLFWwindow* window) {
     check(vkCreateFence(device, &fc, nullptr, &fence_), "fence");
 
     // Shared compute layout.
-    VkDescriptorSetLayoutBinding b[6]{};
-    for (uint32_t i = 0; i < 6; ++i) {
+    VkDescriptorSetLayoutBinding b[7]{};
+    for (uint32_t i = 0; i < 7; ++i) {
         b[i].binding         = i;
         b[i].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         b[i].descriptorCount = i == 0 ? 19u : 1u;
@@ -166,7 +166,7 @@ void Context::init(GLFWwindow* window) {
     }
     VkDescriptorSetLayoutCreateInfo sl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     sl.flags        = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
-    sl.bindingCount = 6;
+    sl.bindingCount = 7;
     sl.pBindings    = b;
     check(vkCreateDescriptorSetLayout(device, &sl, nullptr, &setLayout), "set layout");
     VkPushConstantRange pr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 128};
@@ -362,15 +362,15 @@ void Context::bind(VkCommandBuffer cmd, const Kernel& k, const Bindings& b,
     VkDescriptorBufferInfo info[kSlots];
     for (uint32_t i = 0; i < kSlots; ++i)
         info[i] = {b[i] ? b[i] : dummy_.buf, 0, VK_WHOLE_SIZE};
-    VkWriteDescriptorSet w[6]{};
-    for (uint32_t i = 0; i < 6; ++i) {
+    VkWriteDescriptorSet w[7]{};
+    for (uint32_t i = 0; i < 7; ++i) {
         w[i].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         w[i].dstBinding      = i;
         w[i].descriptorCount = i == 0 ? 19u : 1u;
         w[i].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         w[i].pBufferInfo     = i == 0 ? &info[0] : &info[18 + i];
     }
-    pushDescriptorSet_(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 6, w);
+    pushDescriptorSet_(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 7, w);
     if (pushSize) vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, pushSize, push);
 }
 

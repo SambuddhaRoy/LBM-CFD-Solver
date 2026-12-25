@@ -1,0 +1,428 @@
+#version 460
+// ============================================================================
+// gas.comp — compressible Navier-Stokes, one stage of the time step.
+//
+// The lattice Boltzmann solver conserves mass and momentum at one fixed
+// temperature and is only valid well below the speed of sound. This kernel
+// solves the full equations of a perfect gas instead, on the same grid, body
+// and buffers:
+//
+//   d rho   / dt + div(rho u)                             = 0
+//   d rho u / dt + div(rho u u + p I - tau)               = 0
+//   d E     / dt + div((E + p) u - tau u - k grad T)      = 0
+//   tau = mu (grad u + grad u^T - 2/3 div u I),  p = rho R T,
+//   E = p / (g - 1) + rho u^2 / 2,  mu(T) Sutherland,  k = mu cp / Pr
+//
+// Finite volumes: third-order upwind-biased reconstruction of rho, u, p with
+// van Albada's limiter (Anderson, Thomas & van Leer 1986), HLLC fluxes (Toro
+// 1994), central viscous fluxes, two-stage Runge-Kutta (Heun). HLLC alone
+// makes a bow shock that lies along the grid grow a spike (Quirk 1994), so
+// faces that run along a strong shock use the more diffusive HLL. No subgrid
+// model: at high Reynolds number the limiter dissipates the unresolved eddies.
+//
+// Units: cell = step = 1 as in the LBM, free-stream density 1, R = 1. The time
+// step is folded into the free-stream speed (scaleGas in solver.cpp).
+// F[0..4] = rho, u, v, w, p; F[5..9] = the same after the first stage.
+//
+// Walls (adiabatic, no slip). A face between a fluid cell and the body gets a
+// state built from the flow WALL_H cells off the surface: pressure from the
+// balance with the centrifugal force along a curved wall, normal velocity
+// falling to zero at the surface, and friction from Spalding's law of the wall,
+// which is mu u / y where the grid resolves the boundary layer. The part of the
+// tangential velocity that the grid cannot bring to rest appears as slip.
+// ============================================================================
+#define STORE 0
+#include "lattice.glsl"
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x_id = 1, local_size_y_id = 2, local_size_z = 1) in;
+layout(constant_id = 0) const uint STAGE = 0u;
+const uint SRC = STAGE * 5u, DST = 5u - SRC;
+
+layout(std430, set = 0, binding = 1) readonly buffer Flags { uint8_t flags[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Sdf { float16_t sdf[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer Field { f16vec4 field[]; };
+#if FORCES
+layout(std430, set = 0, binding = 4) writeonly buffer Partials { vec4 partials[]; };
+shared vec3 sForce[32];
+shared vec2 sMass[32];
+vec2 leak = vec2(0.0);          // mass through the wall faces, their number
+#endif
+
+#define MU_INF pc.tau0
+#define GAMMA  pc.vortex.x
+#define MACH   pc.vortex.y
+#define SUTH   pc.vortex.z      // Sutherland's constant over the free-stream temperature
+#define PR     pc.vortex.w
+const float WALL_H = 1.75;      // sqrt 3 puts all eight cells round the point in the air
+
+struct Gas  { float r; vec3 u; float p; };
+struct Flux { float m; vec3 mom; float e; };
+
+float pInf() { const float a = pc.uin.x / MACH; return a * a / GAMMA; }
+Gas load(uint bank, uint n) {
+    return Gas(F[bank].v[n], vec3(F[bank + 1u].v[n], F[bank + 2u].v[n], F[bank + 3u].v[n]), F[bank + 4u].v[n]);
+}
+void store(uint n, Gas g) {
+    F[DST].v[n] = g.r; F[DST + 1u].v[n] = g.u.x; F[DST + 2u].v[n] = g.u.y; F[DST + 3u].v[n] = g.u.z; F[DST + 4u].v[n] = g.p;
+}
+float energy(Gas g) { return g.p / (GAMMA - 1.0) + 0.5 * g.r * dot(g.u, g.u); }
+float viscosity(float T) {
+    const float x = max(T / pInf(), 1e-3);
+    return MU_INF * x * sqrt(x) * (1.0 + SUTH) / (x + SUTH);
+}
+
+// Cell two away: periodic axes wrap, the others stop at the face cell.
+uint far(ivec3 c, int a, int d) {
+    const ivec3 N = ivec3(pc.Nx, pc.Ny, pc.Nz);
+    const bool wrap = a == 0 ? (pc.faces & 4u) != 0u : (pc.faces & uint(a)) == 0u;
+    c[a] += d;
+    c[a] = wrap ? (c[a] + N[a]) % N[a] : clamp(c[a], 0, N[a] - 1);
+    return (uint(c.z) * pc.Ny + uint(c.y)) * pc.Nx + uint(c.x);
+}
+// Index into C of an offset.
+uint dir(ivec3 o) {
+    const uint t[27] = uint[27](99, 12, 99, 10, 6, 15, 99, 17, 99,
+                                 8,  4, 13,  2, 0,  1, 14,  3,  7,
+                                99, 18, 99, 16, 5,  9, 99, 11, 99);
+    return t[(o.z + 1) * 9 + (o.y + 1) * 3 + o.x + 1];
+}
+
+// ─── Fluxes ─────────────────────────────────────────────────────────────────
+
+// Value at the face half a cell towards the neighbour whose difference is dp.
+float limited(float dm, float dp) {
+    const float s = max((2.0 * dm * dp + 1e-14) / (dm*dm + dp*dp + 1e-14), 0.0);
+    return 0.25 * s * ((1.0 - s / 3.0) * dm + (1.0 + s / 3.0) * dp);
+}
+Gas towards(Gas back, Gas c, Gas ahead) {
+    Gas g;
+    g.r = c.r + limited(c.r - back.r, ahead.r - c.r);
+    [[unroll]] for (int k = 0; k < 3; ++k) g.u[k] = c.u[k] + limited(c.u[k] - back.u[k], ahead.u[k] - c.u[k]);
+    g.p = c.p + limited(c.p - back.p, ahead.p - c.p);
+    return g.r > 0.1 * c.r && g.p > 0.1 * c.p ? g : c;
+}
+Gas beyond(Gas a, Gas b) { return Gas(2.0*b.r - a.r, 2.0*b.u - a.u, 2.0*b.p - a.p); }   // a, b, -> next, linearly
+
+Flux euler(Gas g, int a) {
+    const float un = g.u[a];
+    Flux f = Flux(g.r * un, g.r * un * g.u, (energy(g) + g.p) * un);
+    f.mom[a] += g.p;
+    return f;
+}
+// Flux along +a between the states left and right of a face. shock: 0 HLLC .. 1 HLL.
+Flux riemann(Gas L, Gas R, int a, float shock) {
+    const float aL = sqrt(GAMMA * L.p / L.r), aR = sqrt(GAMMA * R.p / R.r);
+    // Upwinding scales the velocity jump with the speed of sound, far too much
+    // in slow flow; Thornber et al. (2008) scale it with the local Mach number.
+    const float z = min(1.0, max(length(L.u) / aL, length(R.u) / aR));
+    const vec3 um = 0.5 * (L.u + R.u), du = 0.5 * z * (L.u - R.u);
+    L.u = um + du; R.u = um - du;
+    const float ul = L.u[a], ur = R.u[a];
+    // Wave speeds from the Roe average (Einfeldt).
+    const float wl = sqrt(L.r), wr = sqrt(R.r), w = 1.0 / (wl + wr);
+    const vec3 u = (wl * L.u + wr * R.u) * w;
+    const float EL = energy(L), ER = energy(R);
+    const float H = ((EL + L.p) / wl + (ER + R.p) / wr) * w;
+    const float ar = sqrt(max((GAMMA - 1.0) * (H - 0.5 * dot(u, u)), 1e-12));
+    const float SL = min(ul - aL, u[a] - ar), SR = max(ur + aR, u[a] + ar);
+    const Flux FL = euler(L, a), FR = euler(R, a);
+    if (SL >= 0.0) return FL;
+    if (SR <= 0.0) return FR;
+    const float ml = L.r * (SL - ul), mr = R.r * (SR - ur);
+    const float S = (R.p - L.p + ml * ul - mr * ur) / (ml - mr);
+    Flux f;
+    if (S >= 0.0) {
+        const float k = ml / (SL - S);
+        vec3 us = L.u; us[a] = S;
+        f.m   = FL.m + SL * (k - L.r);
+        f.mom = FL.mom + SL * (k * us - L.r * L.u);
+        f.e   = FL.e + SL * (k * (EL / L.r + (S - ul) * (S + L.p / ml)) - EL);
+    } else {
+        const float k = mr / (SR - S);
+        vec3 us = R.u; us[a] = S;
+        f.m   = FR.m + SR * (k - R.r);
+        f.mom = FR.mom + SR * (k * us - R.r * R.u);
+        f.e   = FR.e + SR * (k * (ER / R.r + (S - ur) * (S + R.p / mr)) - ER);
+    }
+    if (shock > 0.0) {
+        const float d = 1.0 / (SR - SL);
+        f.m   = mix(f.m,   (SR * FL.m   - SL * FR.m   + SL * SR * (R.r - L.r)) * d, shock);
+        f.mom = mix(f.mom, (SR * FL.mom - SL * FR.mom + SL * SR * (R.r * R.u - L.r * L.u)) * d, shock);
+        f.e   = mix(f.e,   (SR * FL.e   - SL * FR.e   + SL * SR * (ER - EL)) * d, shock);
+    }
+    return f;
+}
+
+// ─── Wall ───────────────────────────────────────────────────────────────────
+
+const float KAPPA = 0.41, E_WALL = 8.432;
+// u+ of the law of the wall from R = y u / nu (see stream.glsl).
+float uPlusFromR(float R) {
+    float up = sqrt(R);
+    if (R > 121.0) { up = 20.0; for (int k = 0; k < 3; ++k) up = log(E_WALL * R / up) / KAPPA; }
+    for (int k = 0; k < 4; ++k) {
+        const float x = KAPPA * min(up, 60.0), ex = exp(x), p2 = 1.0 + x + 0.5*x*x;
+        const float g = up + (ex - p2 - x*x*x/6.0) / E_WALL - R / up;
+        up = clamp(up - g / (1.0 + KAPPA * (ex - p2) / E_WALL + R / (up*up)), 1e-4, max(sqrt(R), 1e-4));
+    }
+    return up;
+}
+
+struct Wall { Gas ghost; vec3 tauw; vec3 n; float p; };   // state one cell on, wall stress, normal, surface pressure
+
+// The surface seen from cell c, whose neighbour at offset e is inside the body.
+// Distances come from c alone: a solid cell of a thin body may be nearer to its
+// other side.
+Wall wallState(ivec3 c, uint n, const Nbr b, uint solid, ivec3 e, Gas own) {
+    const float phi = float(sdf[n]);
+    vec3 g;
+    [[unroll]] for (uint a = 0u; a < 3u; ++a) {
+        const uint ip = 2u*a + 1u, im = ip + 1u;
+        const bool sp = (solid & (1u << ip)) != 0u, sm = (solid & (1u << im)) != 0u;
+        const float dp = float(sdf[nb(b, ip)]) - phi, dm = phi - float(sdf[nb(b, im)]);
+        g[a] = sp == sm ? 0.5 * (dp + dm) : sp ? dm : dp;
+    }
+    const float gl = length(g);
+    const vec3 nw = gl > 0.1 ? g / gl : -vec3(e);
+    const float ps = min(phi + dot(vec3(e), nw), 0.0);     // the ghost's distance
+    // Flow at WALL_H above the ghost's foot, from the fluid cells round it.
+    const vec3 x = vec3(c + e) + (WALL_H - ps) * nw;
+    const ivec3 N = ivec3(pc.Nx, pc.Ny, pc.Nz), i0 = ivec3(floor(x));
+    const vec3 f = x - vec3(i0);
+    Gas I = Gas(0.0, vec3(0.0), 0.0);
+    float ws = 0.0;
+    for (int k = 0; k < 8; ++k) {
+        const ivec3 o = ivec3(k & 1, (k >> 1) & 1, k >> 2);
+        const vec3 h = mix(1.0 - f, f, vec3(o));
+        const float w = h.x * h.y * h.z;
+        const ivec3 q = (i0 + o + N) % N;
+        const uint m = (uint(q.z) * pc.Ny + uint(q.y)) * pc.Nx + uint(q.x);
+        if (w > 0.0 && (uint(flags[m]) & FLAG_SOLID) == 0u) {
+            const Gas s = load(SRC, m);
+            I.r += w * s.r; I.u += w * s.u; I.p += w * s.p; ws += w;
+        }
+    }
+    if (ws > 0.05) { I.r /= ws; I.u /= ws; I.p /= ws; } else I = own;
+    // With a shock in between, that point says nothing about the wall: a bow
+    // shock then collapsed onto the nose, held there by the low pressure read
+    // ahead of it. The cell itself stands in.
+    const float same = clamp(2.0 - 5.0 * abs(log(I.p / own.p)), 0.0, 1.0), above = length(I.u);
+    const float reach = mix(max(phi, 0.0), WALL_H, same);      // from the surface to I
+    I = Gas(mix(own.r, I.r, same), mix(own.u, I.u, same), mix(own.p, I.p, same));
+
+    const float un = dot(I.u, nw);
+    const vec3 ut = I.u - un * nw;
+    const float um = length(ut);
+    const vec3 t = um > 1e-9 ? ut / um : vec3(0.0);
+    // Curvature of the surface along the flow, 1/R > 0 for a convex body.
+    float curv = 0.0;
+    [[unroll]] for (uint q = 1u; q < 19u; q += 2u) {
+        const vec3 cq = vec3(C[q]);
+        const float d2 = float(sdf[nb(b, q)]) + float(sdf[nb(b, q + 1u)]) - 2.0 * phi;    // cq.H.cq
+        // t.H.t from the nine lines through the cell: H_ab = (d2(a+b) - d2(a-b)) / 4.
+        if (q < 7u) curv += dot(cq*cq, t*t) * d2;
+        else {
+            const vec3 s = abs(cq);
+            const float ab = s.x == 0.0 ? t.y*t.z : s.y == 0.0 ? t.x*t.z : t.x*t.y;
+            curv += 0.5 * (cq.x + cq.y + cq.z != 0.0 ? 1.0 : -1.0) * ab * d2;
+        }
+    }
+    // Faded out where the radius is under ten cells: at a sharp trailing edge the
+    // term would hold just the pressure that lets the flow turn round the edge.
+    curv *= clamp(2.0 - 10.0 * abs(curv), 0.0, 1.0);
+    // Friction, and how much of the profile between surface and I is resolved.
+    const float nu = viscosity(I.p / I.r) / I.r;
+    const float up = uPlusFromR(max(WALL_H * um / nu, 1e-6));
+    const float ustar = um / up;
+    const float resolved = clamp(up * nu / max(WALL_H * ustar, 1e-12), 0.0, 1.0);        // u+ / y+
+    Wall W;
+    W.n = nw;
+    W.tauw = I.r * ustar * ustar * t;
+    W.p = max(I.p - I.r * um * um * curv * reach, 0.05 * I.p);
+    W.ghost.p = max(I.p - I.r * um * um * curv * (reach - ps), 0.05 * I.p);
+    W.ghost.r = I.r * pow(W.ghost.p / I.p, 1.0 / GAMMA);
+    // Normal velocity: linear, un y / WALL_H, at the face, with the cell's own
+    // mirrored about it. A ghost simply given the profile's value was nearly at
+    // rest, and supersonic flow ran into the body as if it were not there.
+    // Along the wall: the resolved part of the profile goes linearly through zero
+    // at the surface, the rest slips at the cell's own speed. Slipping at the
+    // faster speed further out kept feeding the flow at the trailing edge, which
+    // then turned round it: lift of 0.12 at zero incidence, with a sign that
+    // depended on where the wing sat on the grid. But no faster than a little over
+    // the flow above it: a cell with its centre almost on the surface has little to
+    // hold it, and on a sphere at Mach 1.5 to 3 such cells ran away (at 48 and 56
+    // cells across; 40 has none).
+    const float uo = dot(own.u, nw);
+    const vec3 slip = own.u - uo * nw;
+    W.ghost.u = nw * (un * (phi + ps) / WALL_H - uo)
+              + mix(slip * min(1.0, 1.2 * above / max(length(slip), 1e-9)) * (1.0 + curv * (phi - ps)), ut * ps / WALL_H, resolved);
+    return W;
+}
+
+// ─── Cell ───────────────────────────────────────────────────────────────────
+
+void cell(uvec3 p, inout vec3 force) {
+    const Nbr b = neighbourhood(p);
+    const uint n = b.n, fl = uint(flags[n]);
+    const ivec3 c = ivec3(p), N = ivec3(pc.Nx, pc.Ny, pc.Nz);
+    const float pi = pInf();
+    const Gas wind = Gas(1.0, pc.uin.xyz, pi);
+    const bool write = STAGE == 1u && pc.writeField != 0u;
+    if ((fl & FLAG_SOLID) != 0u) {      // gas at rest, for when the body moves off the cell
+        store(n, Gas(1.0, vec3(0.0), pi));
+        if (write) field[n] = f16vec4(0.0);
+        return;
+    }
+    if ((fl & (FLAG_EQ | FLAG_OUTLET)) != 0u) {
+        // Edges. Inlet: the wind. Outlet: what arrives, at ambient pressure if
+        // subsonic. Sides: the wind, or what arrives if it leaves supersonically
+        // through a side, so that shocks pass out instead of reflecting.
+        ivec3 in_ = ivec3(0);
+        Gas g = wind;
+        if ((fl & FLAG_OUTLET) != 0u) in_ = ivec3(-1, 0, 0);
+        else if (p.x != 0u) {
+            if ((pc.faces & 1u) != 0u) in_.y = p.y == 0u ? 1 : p.y + 1u == pc.Ny ? -1 : 0;
+            if ((pc.faces & 2u) != 0u) in_.z = p.z == 0u ? 1 : p.z + 1u == pc.Nz ? -1 : 0;
+        }
+        if (in_ != ivec3(0)) {
+            const ivec3 q = c + in_;
+            const Gas I = load(SRC, (uint(q.z) * pc.Ny + uint(q.y)) * pc.Nx + uint(q.x));
+            if ((fl & FLAG_OUTLET) != 0u) {
+                g = I;
+                g.u.x = max(g.u.x, 0.0);
+                if (g.u.x * g.u.x < GAMMA * I.p / I.r) { g.r = I.r * pi / I.p; g.p = pi; }
+            } else if (MACH > 1.0 && dot(I.u, vec3(in_)) < 0.0) g = I;
+        }
+        store(n, g);
+        if (write) field[n] = f16vec4(3.0 * (g.p - pi), g.u);
+        return;
+    }
+
+    Gas G[19];
+    [[unroll]] for (uint q = 0u; q < 19u; ++q) G[q] = load(SRC, nb(b, q));
+    const Gas O = G[0];
+    uint solid = 0u;
+    if ((fl & FLAG_WALL) != 0u)
+        [[unroll]] for (uint q = 1u; q < 19u; ++q)
+            solid |= (uint(flags[nb(b, q)]) & FLAG_SOLID) != 0u ? 1u << q : 0u;
+    const bool near = (fl & FLAG_NEAR) != 0u;
+    const bool viscous = MU_INF > 0.0;
+
+    float dm = 0.0, de = 0.0;
+    vec3 dq = vec3(0.0);
+    [[unroll]] for (int a = 0; a < 3; ++a) {
+        if (N[a] == 1) continue;
+        [[unroll]] for (int s = 1; s >= -1; s -= 2) {
+            const float sg = float(s);
+            ivec3 e = ivec3(0); e[a] = s;
+            const uint qa = uint(2*a + (s > 0 ? 1 : 2)), qb = uint(2*a + (s > 0 ? 2 : 1));
+            const bool sa = (solid & (1u << qa)) != 0u, sb = (solid & (1u << qb)) != 0u;
+            Flux f;
+            if (sa) {
+                const bool road = (pc.faces & 8u) != 0u && a == 1 && s < 0 && p.y == 1u;
+                Wall W;
+                // ponytail: the road moves with the wind, so it only turns the flow, without friction
+                if (road) { W.ghost = O; W.ghost.u.y = -O.u.y; W.p = O.p; W.tauw = vec3(0.0); W.n = vec3(0.0, 1.0, 0.0); }
+                else W = wallState(c, n, b, solid, e, O);
+                const Gas I = sb ? O : towards(G[qb], O, W.ghost);
+                const Gas X = sb ? W.ghost : Gas(W.ghost.r - (I.r - O.r), W.ghost.u - (I.u - O.u), W.ghost.p - (I.p - O.p));
+                const Gas Y = X.r > 0.1 * W.ghost.r && X.p > 0.1 * W.ghost.p ? X : W.ghost;
+                f = s > 0 ? riemann(I, Y, a, 0.0) : riemann(Y, I, a, 0.0);
+                // Shear stress at the surface: tau_aj = tau_w (n_a t_j + t_a n_j). The
+                // wall is adiabatic and at rest, so no heat and no work.
+                f.mom -= W.n[a] * W.tauw + W.tauw[a] * W.n;
+#if FORCES
+                if (!road) {
+                    // A face covers |n_a| of the surface on average: the squares of
+                    // the three add up to the true area.
+                    force += sg * (W.p - pi) * vec3(a == 0, a == 1, a == 2) + W.tauw * abs(W.n[a]);
+                    leak += vec2(sg * f.m, 1.0);
+                }
+#endif
+            } else {
+                const uint m2 = far(c, a, 2 * s);
+                const Gas R = G[qa];
+                const Gas R2 = near && (uint(flags[m2]) & FLAG_SOLID) != 0u ? beyond(O, R) : load(SRC, m2);
+                const Gas B = sb ? beyond(R, O) : G[qb];
+                const Gas I = towards(B, O, R), Y = towards(R2, R, O);
+                // Along the face: pressure ratio for the shock switch, velocity
+                // gradients for the stress.
+                float pmin = min(O.p, R.p), pmax = pmin;
+                mat3 du = mat3(0.0);                    // du[i] = d u / d x_i
+                du[a] = sg * (R.u - O.u);
+                [[unroll]] for (int k = 1; k < 3; ++k) {
+                    const int t = (a + k) % 3;
+                    if (N[t] == 1) continue;
+                    ivec3 et = ivec3(0); et[t] = 1;
+                    const uint q[4] = uint[4](dir(et), dir(-et), dir(e + et), dir(e - et));
+                    Gas v[4];
+                    [[unroll]] for (int j = 0; j < 4; ++j) {
+                        const bool out_ = (solid & (1u << q[j])) != 0u;
+                        v[j] = out_ ? (j < 2 ? O : R) : G[q[j]];
+                    }
+                    const float lo = min(min(v[0].p, v[1].p), min(v[2].p, v[3].p));
+                    const float hi = max(max(v[0].p, v[1].p), max(v[2].p, v[3].p));
+                    if (hi * pmin > pmax * lo) { pmin = lo; pmax = hi; }
+                    du[t] = 0.25 * (v[0].u - v[1].u + v[2].u - v[3].u);
+                }
+                const float shock = clamp((pmax / pmin - 1.2) / 0.8, 0.0, 1.0);
+                f = s > 0 ? riemann(I, Y, a, shock) : riemann(Y, I, a, shock);
+                if (viscous) {
+                    const float To = O.p / O.r, Tr = R.p / R.r, mu = viscosity(0.5 * (To + Tr));
+                    vec3 tau = mu * (du[a] + vec3(du[0][a], du[1][a], du[2][a]));
+                    tau[a] -= mu * (2.0/3.0) * (du[0][0] + du[1][1] + du[2][2]);
+                    f.mom -= tau;
+                    f.e -= dot(0.5 * (O.u + R.u), tau) + mu * GAMMA / ((GAMMA - 1.0) * PR) * sg * (Tr - To);
+                }
+            }
+            dm -= sg * f.m; dq -= sg * f.mom; de -= sg * f.e;
+        }
+    }
+
+    // Heun: U1 = U + L(U), U_new = (U + U1 + L(U1)) / 2.
+    float r = O.r + dm;
+    vec3  m = O.r * O.u + dq;
+    float E = energy(O) + de;
+    if (STAGE == 1u) {
+        const Gas A = load(0u, n);
+        r = 0.5 * (r + A.r); m = 0.5 * (m + A.r * A.u); E = 0.5 * (E + energy(A));
+    }
+    Gas g;
+    g.r = r;
+    g.u = m / r;
+    g.p = (GAMMA - 1.0) * (E - 0.5 * r * dot(g.u, g.u));
+    // Near vacuum, as at the shoulder of a blunt body, the step can take out more
+    // than the cell holds. It then takes the mean of its neighbours. Raising the
+    // density to a floor instead would leave the momentum of a dense cell to a thin
+    // one, at any speed. Written to catch a NaN too.
+    if (!(g.r > 0.01 && g.p > 0.01 * pi)) {
+        g = Gas(0.0, vec3(0.0), 0.0);
+        float k = 0.0;
+        [[unroll]] for (uint q = 1u; q < 7u; ++q)
+            if ((uint(flags[nb(b, q)]) & FLAG_SOLID) == 0u) { g.r += G[q].r; g.u += G[q].u; g.p += G[q].p; k += 1.0; }
+        if (k > 0.0) { g.r /= k; g.u /= k; g.p /= k; } else g = wind;
+    }
+    store(n, g);
+    if (write) field[n] = f16vec4(3.0 * (g.p - pi), g.u);      // p - p_inf = field.x / 3, as in the LBM
+}
+
+void main() {
+    const uvec3 p = gl_GlobalInvocationID;
+    vec3 force = vec3(0.0);
+    if (p.x < pc.Nx && p.y < pc.Ny && p.z < pc.Nz) cell(p, force);
+#if FORCES
+    force = subgroupAdd(force);
+    const vec2 mass = subgroupAdd(leak);
+    if (subgroupElect()) { sForce[gl_SubgroupID] = force; sMass[gl_SubgroupID] = mass; }
+    barrier();
+    if (gl_LocalInvocationID.x == 0u) {
+        vec3 s = vec3(0.0);
+        vec2 ms = vec2(0.0);
+        for (uint k = 0u; k < gl_NumSubgroups; ++k) { s += sForce[k]; ms += sMass[k]; }
+        const uvec3 g = gl_WorkGroupID, ng = gl_NumWorkGroups;
+        const uint w = 2u * ((g.z * ng.y + g.y) * ng.x + g.x);
+        partials[w] = vec4(s, 0.0);
+        partials[w + 1u] = vec4(ms, 0.0, 0.0);
+    }
+#endif
+}

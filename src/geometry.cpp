@@ -217,14 +217,35 @@ void Geometry::destroy() {
 }
 
 glm::vec3 Geometry::extent(const Body& b, bool& through) const {
-    const glm::mat3 toWorld = glm::transpose(bodyRotation(b));
-    glm::vec3 lo(1e30f), hi(-1e30f);
-    auto add = [&](const glm::vec3& p) { const glm::vec3 w = toWorld * p; lo = glm::min(lo, w); hi = glm::max(hi, w); };
     through = (b.shape == Shape::Cylinder || b.shape == Shape::Wing) && b.span <= 0;
+    glm::vec3 lo, hi;
+    bounds(b, lo, hi);
+    return hi - lo;
+}
+
+bool Geometry::refine(Solver& s, const Body& b, int levels) const {
+    glm::vec3 lo, hi;
+    bounds(b, lo, hi);
+    lo = b.center + lo * b.length; hi = b.center + hi * b.length;
+    return s.refineAround({lo.x, lo.y, lo.z}, {hi.x, hi.y, hi.z}, b.length, levels);
+}
+
+bool Geometry::refinementHolds(const Solver& s, const Body& b, int levels) const {
+    glm::vec3 lo, hi;
+    bounds(b, lo, hi);
+    lo = b.center + lo * b.length; hi = b.center + hi * b.length;
+    return s.refinementHolds({lo.x, lo.y, lo.z}, {hi.x, hi.y, hi.z}, b.length, levels);
+}
+
+void Geometry::bounds(const Body& b, glm::vec3& lo, glm::vec3& hi) const {
+    const glm::mat3 toWorld = glm::transpose(bodyRotation(b));
+    lo = glm::vec3(1e30f); hi = glm::vec3(-1e30f);
+    auto add = [&](const glm::vec3& p) { const glm::vec3 w = toWorld * p; lo = glm::min(lo, w); hi = glm::max(hi, w); };
+    const bool through = (b.shape == Shape::Cylinder || b.shape == Shape::Wing) && b.span <= 0;
     if (b.shape == Shape::Mesh) {
         for (const auto& t : mesh_) { add(t.a); add(t.b); add(t.c); }
     } else if (b.shape == Shape::Sphere) {
-        return glm::vec3(1.f);
+        lo = glm::vec3(-0.5f); hi = glm::vec3(0.5f);
     } else {
         // Oriented boxes: cube, cylinder (diameter 1 x span), wing (chord 1,
         // 12% thick, x span). A spanning body counts one length of span.
@@ -233,9 +254,9 @@ glm::vec3 Geometry::extent(const Body& b, bool& through) const {
         if (b.shape == Shape::Cylinder) h = {0.5f, 0.5f, 0.5f * span};
         if (b.shape == Shape::Wing)     h = {0.5f, 0.06f, 0.5f * span};
         for (int k = 0; k < 8; ++k)
-            add({(k & 1) ? h.x : -h.x, (k & 2) ? h.y : -h.y, (k & 4) ? h.z : -h.z});
+            add({((k & 1) ? h.x : -h.x) + (b.shape == Shape::Wing ? 0.25f : 0.f),   // held at the quarter chord
+                 (k & 2) ? h.y : -h.y, (k & 4) ? h.z : -h.z});
     }
-    return hi - lo;
 }
 
 void Geometry::setMesh(std::vector<Triangle> tris, bool watertight) {
@@ -243,7 +264,15 @@ void Geometry::setMesh(std::vector<Triangle> tris, bool watertight) {
     watertight_ = watertight;
 }
 
-void Geometry::apply(Solver& solver, const Body& body) {
+void Geometry::apply(Solver& outer, const Body& given) {
+    Solver& solver = outer.finest();
+    Body body = given;
+    const auto c = outer.toFinest({given.center.x, given.center.y, given.center.z});
+    body.center = {c[0], c[1], c[2]};
+    body.length *= outer.fineScale();
+    if (solver.grid().nz > 1) body.span *= outer.fineScale();
+    // The outer grids hold no body, only the hole under the finer ones.
+    if (outer.child()) ctx_->submitNow([&](VkCommandBuffer cmd) { outer.applyGeometry(cmd); });
     if (body.shape == Shape::Mesh)      prepareMesh(solver, body);
     else if (body.shape == Shape::Wing) prepareWing(body);
     if (body.shape == Shape::Mesh && !watertight_) {
@@ -259,7 +288,7 @@ void Geometry::apply(Solver& solver, const Body& body) {
             solver.applyGeometry(cmd);
         });
     }
-    frontal_ = measureFrontal(solver);
+    frontal_ = measureFrontal(solver) * outer.forceScale();
 }
 
 void Geometry::ensure(gpu::Buffer& buf, VkDeviceSize bytes) {

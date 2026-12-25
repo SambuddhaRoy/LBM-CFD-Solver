@@ -29,6 +29,7 @@ add_executable(WindTunnel
     src/app.cpp
     src/tests.cpp
     src/validate.cpp
+    src/validate_gas.cpp
     src/fluid.cpp
     src/uitest.cpp
 )
@@ -71,6 +72,10 @@ endfunction()
 foreach(P 0 1 2)
     add_shader(step.comp     step_p${P}       -DSTORE=${P} -DFORCES=0)
     add_shader(step.comp     step_force_p${P} -DSTORE=${P} -DFORCES=1)
+    add_shader(step.comp     step_nest_p${P}       -DSTORE=${P} -DFORCES=0 -DNEST=1)
+    add_shader(step.comp     step_nest_force_p${P} -DSTORE=${P} -DFORCES=1 -DNEST=1)
+    add_shader(couple.comp   restrict_p${P}   -DSTORE=${P} -DPASS=0)
+    add_shader(couple.comp   extract_p${P}    -DSTORE=${P} -DPASS=1)
     add_shader(init.comp     init_p${P}       -DSTORE=${P})
     # -O0: the optimizer folds the at-rest revival store into a 16-bit constant
     # and then drops the Int16 capability that constant needs (invalid SPIR-V).
@@ -78,8 +83,12 @@ foreach(P 0 1 2)
     add_shader(classify.comp classify_p${P}   -DSTORE=${P} -O0)
     add_shader(probe.comp    probe_p${P}      -DSTORE=${P})
 endforeach()
+add_shader(couple.comp     prolong -DPASS=2)
 add_shader(wallmask.comp   wallmask)
 add_shader(pinch.comp      pinch)
+add_shader(gas.comp        gas       -DFORCES=0)
+add_shader(gas.comp        gas_force -DFORCES=1)
+add_shader(gas_init.comp   gas_init)
 add_shader(reduce.comp     reduce)
 add_shader(leak.comp       leak)
 add_shader(stats.comp      stats)

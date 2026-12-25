@@ -18,7 +18,8 @@ namespace {
 
 void usage() {
     std::printf(
-        "Wind Tunnel v3: real-time GPU lattice Boltzmann aerodynamics\n\n"
+        "Wind Tunnel v3: real-time GPU aerodynamics, lattice Boltzmann at low speed and\n"
+        "compressible Navier-Stokes above Mach 0.3\n\n"
         "  (no arguments)          interactive wind tunnel\n"
         "  --selftest              GPU solver vs CPU reference, all precisions\n"
         "  --bench                 throughput benchmark (MLUPS)\n"
@@ -30,7 +31,12 @@ void usage() {
         "                          car (--mesh FILE: a car on a moving road at 180, 252,\n"
         "                          324 km/h, or --speed M), airfoil (NACA 0012 lift and\n"
         "                          drag against angle of attack; env WT_RE, WT_AOA,\n"
-        "                          WT_SPAN, WT_TCONV, see validate.cpp), all\n"
+        "                          WT_SPAN, WT_TCONV, see validate.cpp),\n"
+        "                          refine (nested grids, a decaying vortex), gas (compressible\n"
+        "                          solver, exact solutions), gasbodies (cylinder and sphere,\n"
+        "                          Mach 0.2 to 3), all. env WT_LEVELS=N puts N finer grids round\n"
+        "                          the body in bluff, turbulent, airfoil and car; WT_MACH=M runs\n"
+        "                          the airfoil with the compressible solver\n"
         "  --diameter D            turbulent suite: cells across the cylinder (default 40);\n"
         "                          car suite: cells along the car (default 280);\n"
         "                          airfoil suite: cells along the chord (default 128)\n"
@@ -52,11 +58,14 @@ void usage() {
         "  --road                  moving ground under the body (cars)\n"
         "  --speed M               wind speed in m/s (default 30)\n"
         "  --flow F                auto | laminar | les\n"
+        "  --solver S              auto (compressible above Mach 0.3) | low-speed | compressible\n"
+        "  --refine N              finer grids round the body, 0 to 2\n"
         "  --mesh-info FILE        list a model's parts, check it is watertight, and exit\n"
         "  --shape S               sphere | cube | cylinder | wing\n"
         "  --pitch DEG             body pitch (angle of attack)\n"
         "  --view 2d|3d            slice or 3D camera\n"
-        "  --field F               speed | pressure | vorticity | q\n"
+        "  --field F               speed | pressure | vorticity | q, and in compressible runs\n"
+        "                          mach | temperature | schlieren\n"
         "  --zoom X                magnification relative to the fitted view\n");
 }
 
@@ -116,6 +125,8 @@ int main(int argc, char** argv) {
         else if (a == "--ui-test" && i + 1 < argc) setup.uiTestDir = argv[++i];
         else if (a == "--speed" && i + 1 < argc)  { setup.speed = float(std::atof(argv[++i])); speedGiven = true; }
         else if (a == "--flow" && i + 1 < argc)   setup.flowModel = choice(a, argv[++i], {"auto", "laminar", "les"});
+        else if (a == "--solver" && i + 1 < argc) setup.regime = choice(a, argv[++i], {"auto", "low-speed", "compressible"});
+        else if (a == "--refine" && i + 1 < argc) setup.refine = choice(a, argv[++i], {"0", "1", "2"});
         else if (a == "--diameter" && i + 1 < argc) diameter = float(std::atof(argv[++i]));
         else if (a == "--pitch" && i + 1 < argc)  setup.pitch = float(std::atof(argv[++i]));
         else if (a == "--zoom" && i + 1 < argc)   setup.zoom = std::max(1e-3f, float(std::atof(argv[++i])));
@@ -123,7 +134,7 @@ int main(int argc, char** argv) {
         else if (a == "--shape" && i + 1 < argc)
             setup.shape = wt::Shape(choice(a, argv[++i], {"sphere", "cube", "cylinder", "wing"}));
         else if (a == "--field" && i + 1 < argc)
-            setup.field = wt::Field(choice(a, argv[++i], {"speed", "pressure", "vorticity", "q"}));
+            setup.field = wt::Field(choice(a, argv[++i], {"speed", "pressure", "vorticity", "q", "mach", "temperature", "schlieren"}));
         else if (a == "--precision" && i + 1 < argc) {
             if (!parsePrecision(argv[++i], precs)) { usage(); return 2; }
         } else { usage(); return a == "--help" ? 0 : 2; }

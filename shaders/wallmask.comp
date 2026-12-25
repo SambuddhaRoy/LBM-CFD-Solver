@@ -13,7 +13,7 @@ void main() {
     const uint n = cellIndex();
     if (n >= cellCount()) return;
     const uint fl = uint(flags[n]);
-    if ((fl & (FLAG_SOLID | FLAG_EQ | FLAG_OUTLET)) != 0u) return;
+    if ((fl & (FLAG_SOLID | FLAG_EQ | FLAG_OUTLET | 192u)) != 0u) return;   // 192: coupled to another grid (nest.glsl)
     const Nbr b = neighbourhood(coords(n));
     bool touch = false;
     [[unroll]] for (uint q = 1u; q < 19u; ++q)

@@ -57,10 +57,15 @@ layout(push_constant) uniform Params {
     vec4  uin;         // xyz: inlet / far-field velocity
     uint  writeField;  // 1 = write the render field this step
     uint  faces;       // bit 0: Y faces far field, bit 1: Z faces (else periodic), bit 2: X periodic,
-                       // bit 3: moving ground at y = 0
+                       // bit 3: moving ground at y = 0, bit 4: this grid is a child (nest.glsl), bit 5: gas.comp runs it
     uint  pad1;
     uint  wallModel;   // 1 = law-of-the-wall slip at body walls (see stream.glsl)
     uint  sgs;         // subgrid model when smag2 > 0: 0 Smagorinsky, 1 WALE
+    float mixLength;   // wall model: outer mixing length of the boundary layer, cells
+    vec4  vortex;      // x, y, circulation of a point vortex added at the far-field faces (2D airfoils);
+                       // gas.comp: ratio of specific heats, Mach number, Sutherland's constant, Prandtl number
+    uvec4 nest;        // xyz: cells covered by the finer grid; w: time blend of the ghosts (nest.glsl)
+    uvec4 aux;         // used by the transfer passes only (couple.comp)
 } pc;
 
 // ─── DDF storage ────────────────────────────────────────────────────────────

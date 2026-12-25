@@ -126,7 +126,9 @@ public:
             const bool otherSolid = (flags_[other] & SOLID) != 0;
             double qw = 0.5;
             if (fp_.bouzidi) {
-                const double dd = double(sdf_[c]) - double(sdf_[s]);
+                double dd = double(sdf_[c]) - double(sdf_[s]);
+                const double out = double(sdf_[other]) - double(sdf_[c]);   // thin bodies: see linkQ
+                if (out - dd > 0.25) dd = out;
                 qw = dd > 1e-6 ? std::clamp(double(sdf_[c]) / dd, 0.0, 1.0) : 0.5;
             }
             // The GPU's first step finds unblended equilibrium in the wall

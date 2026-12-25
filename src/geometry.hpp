@@ -65,18 +65,26 @@ public:
     bool hasMesh() const { return !mesh_.empty(); }
 
     // Writes the solver's SDF for `body`, then classifies cells (keeping the
-    // flow) and measures the frontal area. Submits and waits.
+    // flow) and measures the frontal area. Submits and waits. On a refined
+    // solver the body goes on the finest grid and must lie inside it.
     void apply(Solver& solver, const Body& body);
 
-    uint32_t frontalCells() const { return frontal_; }   // projected area, cells
+    double frontalCells() const { return frontal_; }   // projected area, cells of the solver passed in
 
     // Axis-aligned size of the body as placed in the tunnel, in units of its
     // length; `through` is set for cylinders and wings spanning the domain.
     glm::vec3 extent(const Body& b, bool& through) const;
 
+    // Puts `levels` finer grids round the body (Solver::refineAround), or takes
+    // them away. False if they do not fit in the tunnel.
+    bool refine(Solver& solver, const Body& b, int levels) const;
+    // Whether the finer grids there are still suit the body.
+    bool refinementHolds(const Solver& solver, const Body& b, int levels) const;
+
 private:
     static constexpr uint32_t kBin = 4;     // parity-ray bin size, cells
 
+    void bounds(const Body& b, glm::vec3& lo, glm::vec3& hi) const;   // about its centre, body lengths
     void ensure(gpu::Buffer& buf, VkDeviceSize bytes);
     void prepareWing(const Body& b);
     void prepareMesh(Solver& s, const Body& b);
@@ -96,7 +104,7 @@ private:
     gpu::Buffer tris_, bins_, scratch_; // mesh voxelization working set
     uint32_t    nTris_ = 0, nbY_ = 0, nbZ_ = 0;
     glm::ivec3  boxOrigin_{0}, boxDims_{1};
-    uint32_t    frontal_ = 0;
+    double      frontal_ = 0;
 };
 
 } // namespace wt

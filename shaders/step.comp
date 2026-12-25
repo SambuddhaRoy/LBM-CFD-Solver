@@ -28,6 +28,30 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #include "lattice.glsl"
 #include "stream.glsl"
+#ifndef NEST
+#define NEST 0
+#endif
+#if NEST
+#include "nest.glsl"
+
+// State of a cell coupled to another grid. pc.nest.w: bit 0 = which half of the
+// ghost store holds the parent's time t, bit 1 = this is the second half step.
+Macro imposedState(uvec3 p, uint fl) {
+    const bool child = (pc.faces & 16u) != 0u;
+    const ivec3 dims = ivec3(pc.Nx, pc.Ny, pc.Nz);
+    const uint ng = child ? faceSlots(dims) : 0u;
+    if ((fl & FLAG_COVER) != 0u) {
+        const uint i = 3u * (2u * ng + faceSlot(ivec3(p), coverBox()));
+        return Macro(imposed[i], imposed[i + 1u], imposed[i + 2u]);
+    }
+    const uint s = faceSlot(ivec3(p), Box(ivec3(0), dims - 1));
+    const uint phase = pc.nest.w & 1u;
+    const uint i = 3u * (phase * ng + s), j = 3u * ((1u - phase) * ng + s);
+    const float w = (pc.nest.w & 2u) != 0u ? 0.5 : 0.0;
+    return Macro(mix(imposed[i], imposed[j], w), mix(imposed[i + 1u], imposed[j + 1u], w),
+                 mix(imposed[i + 2u], imposed[j + 2u], w));
+}
+#endif
 
 #ifndef FORCES
 #define FORCES 0
@@ -71,6 +95,14 @@ vec3 noise(uvec3 key) { return vec3(pcg3(key)) * (2.0 / 4294967296.0) - 1.0; }
 // is blended between random keyframes every 32 steps, so it is smooth in time.
 vec3 inletVelocity(uvec3 p) {
     vec3 u = pc.uin.xyz;
+    // A lifting section bends the flow far beyond the tunnel box: its velocity
+    // falls only as 1/r. Holding these faces at the undisturbed velocity tilts
+    // the lift back into drag, so add the field of the section's circulation
+    // (Thomas & Salas 1986).
+    if (pc.vortex.z != 0.0) {
+        const vec2 r = vec2(p.xy) - pc.vortex.xy;
+        u.xy += pc.vortex.z / (6.283185307 * dot(r, r)) * vec2(r.y, -r.x);
+    }
     if (pc.turb > 0.0 && p.x == 0u) {
         const uint k = pc.t / 32u;
         const float s = float(pc.t % 32u) / 32.0;
@@ -164,10 +196,10 @@ void storePairs(const Nbr b, const Collision k, uint solid, bool road, inout vec
         // wall slot, where the next step's bounce-back read will find it.
         if (sm != sp && pc.bouzidi != 0.0 && !rA && !rC) {
             if (sp) {
-                const float q = linkQ(n, nb(b, i));
+                const float q = linkQ(n, nb(b, i), nb(b, i + 1u));
                 if (q >= 0.5) { const float r = 0.5 / q; fa = r*fa + (1.0 - r)*fb; }
             } else {
-                const float q = linkQ(n, nb(b, i + 1u));
+                const float q = linkQ(n, nb(b, i + 1u), nb(b, i));
                 if (q >= 0.5) { const float r = 0.5 / q; fb = r*fb + (1.0 - r)*fa; }
             }
         }
@@ -180,6 +212,9 @@ void cell(uvec3 p, inout vec3 force) {
     const Nbr b = neighbourhood(p);
     const uint fl = uint(flags[b.n]);
     if ((fl & FLAG_SOLID) != 0u) return;
+#if NEST
+    if ((fl & FLAG_OFF) == FLAG_OFF) return;
+#endif
     const bool odd = ODD;
     // Inlet, far-field and outlet faces are imposed equilibria. They run the
     // same code as every other cell with density, velocity and stress
@@ -201,7 +236,7 @@ void cell(uvec3 p, inout vec3 force) {
 #if FORCES
     force += fin;
 #endif
-    const float rhom1 = m.rhom1;
+    float rhom1 = m.rhom1;
     const vec3 mom = m.mom;
     const float sxx = m.sxx, syy = m.syy, szz = m.szz, sxy = m.sxy, syz = m.syz, sxz = m.sxz;
 
@@ -222,7 +257,7 @@ void cell(uvec3 p, inout vec3 force) {
                                       : inletVelocity(p);
         if ((fl & FLAG_OUTLET) != 0u) k.u.x = max(k.u.x, 0.0);
     }
-    const vec3 u = k.u;
+    vec3 u = k.u;
     k.uu15 = 1.5 * dot(u, u);
 
     // Non-equilibrium stress from the raw second moments of the shifted
@@ -235,6 +270,20 @@ void cell(uvec3 p, inout vec3 force) {
     k.pyz = syz - k.rho*u.y*u.z;
     k.pxz = sxz - k.rho*u.x*u.z;
     if (face) { k.pxx = 0.0; k.pyy = 0.0; k.pzz = 0.0; k.pxy = 0.0; k.pyz = 0.0; k.pxz = 0.0; }
+#if NEST
+    // tau from the strain rate directly: |S| = 3/2 |sigma| / rho.
+    const bool coupled = (fl & FLAG_OFF) != 0u;
+    float tauCoupled = pc.tau0;
+    if (coupled) {
+        const Macro s = imposedState(p, fl);
+        rhom1 = s.a.x; k.rhom1 = s.a.x; k.rho = 1.0 + s.a.x; k.u = s.a.yzw;
+        k.uu15 = 1.5 * dot(k.u, k.u);
+        tauCoupled += 3.0 * pc.smag2 * 1.41421356 * 1.5 / k.rho
+                    * sqrt(dot(s.b.xyz, s.b.xyz) + 2.0*(s.b.w*s.b.w + dot(s.c.xy, s.c.xy)));
+        k.pxx = tauCoupled*s.b.x; k.pyy = tauCoupled*s.b.y; k.pzz = tauCoupled*s.b.z;
+        k.pxy = tauCoupled*s.b.w; k.pyz = tauCoupled*s.c.x; k.pxz = tauCoupled*s.c.y;
+    }
+#endif
 
     // Smagorinsky. With S = -P / (2 rho cs^2 tau) and nu_t = (C dx)^2 |S|,
     // tau = tau0 + 3 nu_t closes to tau = (tau0 + sqrt(tau0^2 + 18 sqrt2 C^2 Q / rho)) / 2,
@@ -252,6 +301,17 @@ void cell(uvec3 p, inout vec3 force) {
                              + 2.0*(k.pxy*k.pxy + k.pyz*k.pyz + k.pxz*k.pxz));
         tau = 0.5 * (pc.tau0 + sqrt(pc.tau0*pc.tau0 + 25.45584412 * pc.smag2 * Q / k.rho));
     }
+    // Boundary layer over the wall-modelled cells: Smagorinsky mixes far too
+    // little there, so the air above gave up a third less momentum to the wall
+    // than the law of the wall asks for (C_D 0.0059 at 0 deg against 0.0081).
+    // Prandtl's mixing length, on the vorticity rather than the strain so that
+    // it stays off in the irrotational flow round a wing's nose.
+    if (pc.wallModel != 0u && !face && !road && solid == 0u && (fl & FLAG_NEAR) != 0u) {
+        const mat3 g = velocityGradient(b);
+        const vec3 w = vec3(g[1][2] - g[2][1], g[2][0] - g[0][2], g[0][1] - g[1][0]);
+        const float l = min(0.41 * float(sdf[b.n]), pc.mixLength);
+        tau = max(tau, pc.tau0 + 3.0 * l * l * length(w));
+    }
     // Wall-modelled cell: its log-layer viscosity is what the slip assumes.
     if (m.tauw > 0.0 && !face) tau = m.tauw;
     // The row above a moving road needs some viscosity: at tau - 1/2 ~ 1e-6
@@ -264,10 +324,13 @@ void cell(uvec3 p, inout vec3 force) {
     // (at most 1/16 of the tunnel) damps eddies before they reach it. Far
     // behind the body, it does not touch the forces.
     const uint sponge = min(16u, pc.Nx / 16u);
-    if ((pc.faces & 4u) == 0u && p.x + sponge >= pc.Nx) {
+    if ((pc.faces & 20u) == 0u && p.x + sponge >= pc.Nx) {
         const float s = float(p.x + sponge + 1u - pc.Nx) / float(sponge);
         tau = max(tau, 0.5 + 0.3 * s * s);
     }
+#if NEST
+    if (coupled) { tau = tauCoupled; u = k.u; }
+#endif
     k.keep = 1.0 - 1.0 / tau;
 
     // Third order: equilibrium rho u u u plus the recursive off-equilibrium

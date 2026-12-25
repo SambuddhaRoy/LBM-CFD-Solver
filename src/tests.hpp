@@ -25,5 +25,8 @@ int runBenchmark(gpu::Context& ctx, const BenchOptions& o);
 // model and wind speed in m/s (0: 50, 70 and 90 m/s).
 int runValidation(gpu::Context& ctx, Precision prec, const std::string& suite = "standard",
                   float diameter = 0.f, const std::string& mesh = "", float speed = 0.f);
+// Compressible solver: exact solutions, and bodies D cells across (validate_gas.cpp).
+void gasSuite(gpu::Context& ctx, bool& ok);
+void gasBodies(gpu::Context& ctx, bool& ok, float D);
 
 } // namespace wt

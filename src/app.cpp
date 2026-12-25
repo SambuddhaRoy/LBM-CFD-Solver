@@ -92,12 +92,15 @@ int App::run(const StartSetup& setup) {
     captureFrames_ = setup.captureFrames;
     body_.shape    = setup.shape;
     body_.pitch    = setup.pitch;
+    wallModel_     = body_.shape == Shape::Wing;
     view_.mode3d   = setup.view3d;
     view_.field    = setup.field;
     startZoom_     = setup.zoom;
     speed_         = setup.speed;
     road_          = setup.road;
     flowModel_     = setup.flowModel;
+    regime_        = setup.regime;
+    refineLevels_  = std::clamp(setup.refine, 0, Renderer::kLevels - 1);
     initWindow();
     ctx_.init(window_);
     initSwapchain();
@@ -117,15 +120,16 @@ int App::run(const StartSetup& setup) {
         VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         gpu::check(vkCreateSemaphore(ctx_.device, &si, nullptr, &f.acquired), "frame semaphore");
     }
-    initImGui();
-    geometry_.create(ctx_);
-    renderer_.create(ctx_);
-    rebuildSolver();
     if (!setup.uiTestDir.empty()) {
         // The test drops the model itself, part way through.
         uiTest_ = std::make_unique<UiTest>(setup.uiTestDir);
         uiTest_->buildScenario(setup.meshPath);
-    } else if (!setup.meshPath.empty()) loadMeshFile(setup.meshPath);
+    }
+    initImGui();
+    geometry_.create(ctx_);
+    renderer_.create(ctx_);
+    rebuildSolver();
+    if (!uiTest_ && !setup.meshPath.empty()) loadMeshFile(setup.meshPath);
     if (setup.realtime) {
         // No throughput measured yet: plan with a typical figure; the pacing
         // check refits within a few seconds if it was optimistic.
@@ -227,7 +231,8 @@ void App::initImGui() {
     for (const char* f : fonts)
         if (std::filesystem::exists(f)) { io.Fonts->AddFontFromFileTTF(f, 16.f * scale); break; }
 
-    ImGui_ImplGlfw_InitForVulkan(window_, true);
+    // The UI test drives the app itself: real mouse and keyboard events stay out.
+    ImGui_ImplGlfw_InitForVulkan(window_, !uiTest_);
     ImGui_ImplVulkan_InitInfo ii{};
     ii.ApiVersion         = VK_API_VERSION_1_3;
     ii.Instance           = ctx_.instance;
@@ -259,6 +264,8 @@ void App::rebuildSolver() {
     if (realtime_) { g.nx = rtGrid_[0]; g.ny = rtGrid_[1]; g.nz = rtGrid_[2]; }
     else { g.nx = kGrids[gridIndex_].nx; g.ny = kGrids[gridIndex_].ny; g.nz = kGrids[gridIndex_].nz; }
     g.precision = precision_;
+    updateFluid();
+    g.gas = wantGas();
     try {
         solver_.create(ctx_, g);
     } catch (const std::exception& e) {
@@ -306,8 +313,11 @@ void App::rebuildSolver() {
     placeOnRoad();
     for (auto& f : frames_) f.stepped = false;
     stepsSmooth_ = 1; stepsPerFrame_ = 1;   // re-measure on the new grid
-    applyGeometry();
+    const bool asked = resetRequested_;
+    applyGeometry();                        // may ask for the reset that follows anyway
+    resetRequested_ = asked;
     resetFlow();
+    if (!solver_.grid().gas && view_.field > Field::QCriterion) view_.field = Field::Speed;
     view_.slice = body_.center.z;
     fitPending_ = true;
 }
@@ -351,12 +361,29 @@ void App::placeOnRoad() {
 void App::applyGeometry() {
     vkDeviceWaitIdle(ctx_.device);
     if (body_.shape == Shape::Mesh && !geometry_.hasMesh()) body_.shape = Shape::Sphere;
+    // A wing or cylinder spanning the tunnel is a 2D section: undisturbed wind
+    // imposed on the side faces would cut through it (C_D 0.037 instead of 0.025
+    // for the wing at 10 deg), so those become periodic.
+    solver_.flow.periodicZ = spansTunnel();
+    // The finer grids stay put while the body turns or moves inside them. New
+    // ones start empty, so the flow restarts with them.
+    const int levels = realtime_ || solver_.grid().gas ? 0 : refineLevels_;
+    if (!geometry_.refinementHolds(solver_, body_, levels)) {
+        const bool had = solver_.levels() > 0;
+        if (!geometry_.refine(solver_, body_, levels)) {
+            status_ = "No room for " + std::to_string(levels) + " finer grid" + (levels > 1 ? "s" : "") + ": using "
+                    + std::to_string(solver_.levels()) + ". Try a smaller body, a larger tunnel or FP16 storage.";
+            statusUntil_ = glfwGetTime() + 6;
+        }
+        if (had || solver_.levels() > 0) resetRequested_ = true;
+    }
     geometry_.apply(solver_, body_);
     updateScaling();
 }
 
 void App::resetFlow() {
     vkDeviceWaitIdle(ctx_.device);
+    solver_.flow.circulation = 0.f;
     ++resetCount_;
     updateScaling();
     ctx_.submitNow([&](VkCommandBuffer cmd) { solver_.reset(cmd); });
@@ -364,18 +391,51 @@ void App::resetFlow() {
     for (auto& f : frames_) f.stepped = false;
 }
 
-void App::updateScaling() {
+void App::updateFluid() {
     props_ = properties(ambient_);
     reRequested_ = float(speed_ * length_ / props_.nu);
     mach_ = float(speed_ / props_.sound);
+}
+
+// Lattice Boltzmann holds up to about Mach 0.3, where the density starts to
+// change by more than 5 %. Water stays incompressible at any speed offered, and
+// real time cannot afford the short time steps.
+bool App::wantGas() const {
+    return !realtime_ && props_.gamma > 0 && (regime_ == 2 || (regime_ == 0 && mach_ > 0.3f));
+}
+
+void App::updateScaling() {
+    updateFluid();
     const float cells = std::max(body_.length, 1.f);
+    if (wantGas() != solver_.grid().gas) rebuildRequested_ = true;
+    if (solver_.grid().gas) {
+        auto& f = solver_.flow;
+        const GasScaling s = scaleGas(mach_, reRequested_, cells);
+        const bool air = ambient_.kind == FluidKind::Air;
+        f.uIn = s.uIn; f.nu = s.nu; f.mach = mach_;
+        f.gamma = float(props_.gamma);
+        f.sutherland = float((air ? 110.4 : 222.0) / ambient_.T);       // as in fluid.cpp
+        f.prandtl = air ? 0.71f : 0.76f;
+        f.wallModel = false;
+        reSimulated_ = reRequested_;
+        reResolved_ = 0.f; tauClamped_ = false;
+        dx_ = length_ / cells;
+        dt_ = f.uIn * dx_ / speed_;
+        return;
+    }
     const float u = solver_.flow.uIn;
-    const FlowScaling s = scaleFlow(reRequested_, cells, u, flowModel_);
+    const FlowScaling s = scaleFlow(reRequested_, cells, u, flowModel_, solver_.levels());
     solver_.flow.tau = s.tau;
     solver_.flow.smagorinsky = s.smagorinsky;
+    solver_.flow.mixLength = s.mixLength;
     reSimulated_ = s.reSimulated;
     reResolved_ = s.reResolved;
     tauClamped_ = s.limited;
+    const bool wm = wallModel_ && s.smagorinsky > 0 && s.reSimulated > 2e4f;
+    if (wm != solver_.flow.wallModel) {
+        solver_.flow.wallModel = wm;
+        geometryDirty_ = true;      // it decides which cells are solid (classify.comp)
+    }
     dx_ = length_ / cells;
     dt_ = speed_ > 0 ? u * dx_ / speed_ : 0.f;
 }
@@ -386,7 +446,12 @@ void App::updateScaling() {
 double App::referenceArea() const {
     if (body_.shape == Shape::Wing)
         return double(body_.length) * (body_.span > 0 ? body_.span : double(solver_.grid().nz));
-    return std::max<uint32_t>(geometry_.frontalCells(), 1);
+    return std::max(geometry_.frontalCells(), 1.0);
+}
+
+bool App::spansTunnel() const {
+    return body_.span <= 0 && (body_.shape == Shape::Cylinder || body_.shape == Shape::Wing)
+        && body_.yaw == 0.f && body_.roll == 0.f;
 }
 
 glm::vec3 App::bodyBoundsHalf() const {
@@ -435,8 +500,13 @@ void App::collectResults(Frame& f, uint32_t slot) {
     if (!f.stepped) return;
     f.stepped = false;
     simMs_ = solver_.lastBatchMs(slot);
-    if (simMs_ > 0) mlups_ = double(solver_.cells()) * f.steps / (simMs_ * 1e3);
+    if (simMs_ > 0) mlups_ = double(solver_.updatesPerStep()) * f.steps / (simMs_ * 1e3);
     force_ = solver_.forces(slot);
+    // Far-field faces of a lifting section: see inletVelocity in step.comp.
+    auto& fl = solver_.flow;
+    const bool lifting = body_.shape == Shape::Wing && spansTunnel() && !road_ && std::isfinite(force_[1]);
+    fl.vortexX = body_.center.x; fl.vortexY = body_.center.y;
+    fl.circulation = lifting ? followCirculation(fl.circulation, force_[1], fl.uIn, float(solver_.grid().nz), f.steps) : 0.f;
     stats_ = solver_.stats(slot);
     const double area = referenceArea();
     const double q = 0.5 * solver_.flow.uIn * solver_.flow.uIn;
@@ -444,23 +514,26 @@ void App::collectResults(Frame& f, uint32_t slot) {
     push(histCl_, float(force_[1] / (q * area)));
     push(histResidual_, float(std::log10(std::max(stats_.residual, 1e-12f))));
     // Safety net: the collision caps |u| at 0.4, so a peak there (or a NaN)
-    // means the run diverged. Restart rather than show a dead field.
-    if (!std::isfinite(stats_.maxU) || stats_.maxU > 0.39f) {
+    // means the run diverged. Restart rather than show a dead field. A gas
+    // cannot go faster than with all its heat turned into speed.
+    const float limit = solver_.grid().gas ? 1.5f * fl.uIn * std::sqrt(1.f + 2.f / ((fl.gamma - 1.f) * fl.mach * fl.mach)) : 0.39f;
+    if (!std::isfinite(stats_.maxU) || stats_.maxU > limit) {
         // Report where (rare, so the full readback is affordable).
         std::vector<float> rhoU;
-        solver_.probe(rhoU);
-        const auto& g = solver_.grid();
+        solver_.finest().probe(rhoU);
+        const auto& g = solver_.finest().grid();
         size_t worst = 0; double wu = -1;
-        for (size_t c = 0; c < solver_.cells(); ++c) {
+        for (size_t c = 0; c < solver_.finest().cells(); ++c) {
             const double v = std::hypot(rhoU[4 * c + 1], rhoU[4 * c + 2], rhoU[4 * c + 3]);
             if (!std::isfinite(v)) { worst = c; break; }
             if (v > wu) { wu = v; worst = c; }
         }
-        std::fprintf(stderr, "flow diverged: |u| %.3f, rho %.3f at (%zu, %zu, %zu) of %u x %u x %u, body at (%.0f, %.0f, %.0f)\n",
+        std::fprintf(stderr, "flow diverged: |u| %.3f, rho %.3f at (%zu, %zu, %zu) of %u x %u x %u, body at (%.0f, %.0f, %.0f) of the outer grid\n",
                      wu, rhoU[4 * worst], worst % g.nx, worst / g.nx % g.ny, worst / (size_t(g.nx) * g.ny),
                      g.nx, g.ny, g.nz, body_.center.x, body_.center.y, body_.center.z);
         resetRequested_ = true;
-        status_ = "The flow diverged and was restarted. Lower the lattice speed if it repeats.";
+        status_ = solver_.grid().gas ? "The flow diverged and was restarted."
+                                     : "The flow diverged and was restarted. Lower the lattice speed if it repeats.";
         statusUntil_ = glfwGetTime() + 8;
     }
     // Fill a GPU-time budget per frame with steps, whatever the grid size.
@@ -683,7 +756,7 @@ void App::drawControls(float width, float height) {
         if (realtime_) {
             savedGridIndex_ = gridIndex_;
             savedBody_ = body_;
-            planRealtime(mlups_ > 0 ? mlups_ * 1e6 : 8e9);
+            planRealtime(mlups_ > 0 && !solver_.grid().gas ? mlups_ * 1e6 : 8e9);
         } else {
             gridIndex_ = savedGridIndex_;
             restoreBody_ = true;
@@ -713,6 +786,9 @@ void App::drawControls(float width, float height) {
 #endif
             } else {
                 body_.shape = Shape(s);
+                // Without it a wing stalls at angles where a real one does not;
+                // it is not validated on other bodies.
+                wallModel_ = body_.shape == Shape::Wing;
                 placeOnRoad();
                 geometryDirty_ = true;
                 if (realtime_) { planRealtime(rtThroughput_); rebuildRequested_ = true; }
@@ -800,7 +876,7 @@ void App::drawControls(float width, float height) {
         }
         // Ambient state. Temperature and pressure set the fluid's density,
         // viscosity and speed of sound, hence Re, Mach and every
-        // dimensional result. The flow itself is isothermal.
+        // dimensional result.
         float tC = float(ambient_.T - 273.15);
         const bool liquid = ambient_.kind == FluidKind::Water;
         if (ImGui::SliderFloat("Temperature", &tC, liquid ? 0.5f : -90.f, liquid ? 99.5f : 400.f, "%.1f C")) {
@@ -841,13 +917,27 @@ void App::drawControls(float width, float height) {
         // In real time the step rate depends on speed and length, so the
         // tunnel is refitted when either settles (on release, not mid-drag).
         bool refit = false;
-        ch |= ImGui::SliderFloat("Wind speed", &speed_, 0.5f, 340.f, "%.1f m/s", ImGuiSliderFlags_Logarithmic);
+        ch |= ImGui::SliderFloat("Wind speed", &speed_, 0.5f, 1700.f, "%.1f m/s", ImGuiSliderFlags_Logarithmic);
         refit |= ImGui::IsItemDeactivatedAfterEdit();
         tag("Wind speed");
         ch |= ImGui::SliderFloat("Body length", &length_, 0.005f, 50.f, "%.3f m", ImGuiSliderFlags_Logarithmic);
         refit |= ImGui::IsItemDeactivatedAfterEdit();
         tag("Body length");
-        ImGui::BeginDisabled(realtime_);
+        const char* regimes[] = {"Auto", "Low speed", "Compressible"};
+        ImGui::BeginDisabled(realtime_ || liquid);
+        if (ImGui::Combo("Solver", &regime_, regimes, 3)) updateScaling();
+        tag("Solver");
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("Low speed: lattice Boltzmann, which solves the Navier-Stokes equations for a\n"
+                              "gas at constant temperature. Fast, and right up to about Mach 0.3.\n"
+                              "Compressible: the full Navier-Stokes equations with the energy equation, for\n"
+                              "transonic and supersonic flow: shocks, heating, changing density. About six\n"
+                              "times slower, no finer grids, no real time.\n"
+                              "Auto: compressible above Mach 0.3.");
+        const bool gas = solver_.grid().gas;
+        ImGui::TextDisabled("Now: %s, Mach %.2f", gas ? "compressible" : "low speed", mach_);
+        ImGui::BeginDisabled(realtime_ || gas);
         ch |= ImGui::SliderFloat("Lattice speed", &solver_.flow.uIn, 0.02f, 0.15f, "%.3f");
         tag("Lattice speed");
         ImGui::EndDisabled();
@@ -865,6 +955,7 @@ void App::drawControls(float width, float height) {
             if (std::abs(rtLength_ / before - 1.f) > 0.15f) rebuildRequested_ = true;
             else { rtLength_ = before; rtCenter_ = center; std::copy(grid, grid + 3, rtGrid_); }
         }
+        ImGui::BeginDisabled(gas);      // the compressible solver has its own walls and needs no model
         const char* models[] = {"Auto", "Laminar (resolved)", "Turbulent (LES)"};
         if (ImGui::Combo("Flow model", &flowModel_, models, 3)) updateScaling();
         tag("Flow model");
@@ -875,31 +966,34 @@ void App::drawControls(float width, float height) {
                               "Turbulent: Smagorinsky LES for eddies smaller than a cell.\n"
                               "Auto: LES only above Re %.0f, where this body's resolution stops\n"
                               "resolving the smallest eddies.", reResolved_, reResolved_);
-        ImGui::TextDisabled("Now: %s", solver_.flow.smagorinsky > 0 ? "turbulent, LES on" : "laminar, resolved");
+        if (!gas) ImGui::TextDisabled("Now: %s", solver_.flow.smagorinsky > 0 ? "turbulent, LES on" : "laminar, resolved");
         ImGui::Checkbox("Interpolated walls", &solver_.flow.bouzidi);
         tag("Interpolated walls");
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("Bouzidi bounce-back: the wall sits at its true sub-cell position\n"
                               "instead of on the voxel staircase.");
-        ImGui::Checkbox("Wall model", &solver_.flow.wallModel);
+        if (ImGui::Checkbox("Wall model", &wallModel_)) updateScaling();
         tag("Wall model");
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("Law-of-the-wall slip at the body for high Reynolds numbers, where the\n"
                               "first cell is far outside the viscous sublayer. Cuts the drag of attached\n"
-                              "flow several-fold; validated on an airfoil in 2D only.");
+                              "flow several-fold. Acts only above Re 20 000 with LES. On by default for\n"
+                              "the wing; validated on an airfoil in 2D only.");
         ImGui::SliderFloat("Inlet turbulence", &solver_.flow.turbulence, 0.f, 0.1f, "%.3f");
         tag("Inlet turbulence");
+        ImGui::EndDisabled();
     }
 
     const bool gridOpen = ImGui::CollapsingHeader("Grid", ImGuiTreeNodeFlags_DefaultOpen);
     tag("Grid");
     if (gridOpen) {
+        const double cellBytes = solver_.grid().gas ? Solver::bytesPerCell(solver_.grid()) : bytesPerCell(precision_);
         auto label = [&](int i) {
             const auto& p = kGrids[i];
             const double cells = double(p.nx) * p.ny * p.nz;
             static char buf[96];
             std::snprintf(buf, sizeof buf, "%s  (%.0fM, %.1f GiB)", p.name, cells / 1e6,
-                          cells * bytesPerCell(precision_) / double(1ull << 30));
+                          cells * cellBytes / double(1ull << 30));
             return buf;
         };
         if (realtime_)
@@ -908,7 +1002,7 @@ void App::drawControls(float width, float height) {
         else if (ImGui::BeginCombo("Cells", label(gridIndex_))) {
             tag("Cells");
             for (int i = 0; i < int(std::size(kGrids)); ++i) {
-                const double need = double(kGrids[i].nx) * kGrids[i].ny * kGrids[i].nz * bytesPerCell(precision_);
+                const double need = double(kGrids[i].nx) * kGrids[i].ny * kGrids[i].nz * cellBytes;
                 const bool fits = need < 0.92 * double(ctx_.vramBytes);
                 if (ImGui::Selectable(label(i), i == gridIndex_, fits ? 0 : ImGuiSelectableFlags_Disabled)) {
                     gridIndex_ = i;
@@ -917,10 +1011,21 @@ void App::drawControls(float width, float height) {
             }
             ImGui::EndCombo();
         } else tag("Cells");
+        const char* finer[] = {"Off", "2x finer round the body", "4x finer round the body"};
+        ImGui::BeginDisabled(realtime_ || solver_.grid().gas);
+        if (ImGui::Combo("Refinement", &refineLevels_, finer, Renderer::kLevels)) geometryDirty_ = true;
+        tag("Refinement");
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("Nested boxes of smaller cells round the body: the detail of a much larger grid\n"
+                              "where it matters. Size (cells) stays in cells of the outer grid. Under a car\n"
+                              "it keeps gaps open that the outer grid would close. Low-speed solver only.");
+        ImGui::BeginDisabled(solver_.grid().gas);
         const char* precs[] = {"FP32", "FP16S", "FP16C"};
         int p = int(precision_);
         if (ImGui::Combo("Storage", &p, precs, 3)) { precision_ = Precision(p); rebuildRequested_ = true; }
         tag("Storage");
+        ImGui::EndDisabled();
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("Memory format of the distribution functions; arithmetic is always FP32.\n"
                               "FP16C halves memory and roughly doubles speed. Against FP32 it moves bluff-body\n"
@@ -933,9 +1038,11 @@ void App::drawControls(float width, float height) {
     if (viewOpen) {
         ImGui::RadioButton("2D slice", &view_.mode3d, 0); tag("2D slice"); ImGui::SameLine();
         ImGui::RadioButton("3D (V)", &view_.mode3d, 1); tag("3D (V)");
-        const char* fields[] = {"Velocity", "Pressure", "Vorticity", "Q-criterion"};
+        const char* fields[] = {"Velocity", "Pressure", "Vorticity", "Q-criterion", "Mach number", "Temperature",
+                                "Density gradient"};
+        const int nFields = solver_.grid().gas ? 7 : 4;
         int fi = int(view_.field);
-        if (ImGui::Combo("Field (1-4)", &fi, fields, 4)) view_.field = Field(fi);
+        if (ImGui::Combo("Field (1-7)", &fi, fields, nFields)) view_.field = Field(fi);
         tag("Field");
         const int oldAxis = view_.axis;
         ImGui::Text("Slice normal"); ImGui::SameLine();
@@ -974,7 +1081,7 @@ void App::drawControls(float width, float height) {
     ImGui::PopItemWidth();
 
     ImGui::Separator();
-    ImGui::TextDisabled("Wheel: zoom   Drag: pan (2D) / orbit (3D)\nRight drag: pan (3D)   1-4: field   V: 2D/3D");
+    ImGui::TextDisabled("Wheel: zoom   Drag: pan (2D) / orbit (3D)\nRight drag: pan (3D)   1-7: field   V: 2D/3D");
     ImGui::End();
 }
 
@@ -988,7 +1095,10 @@ void App::drawStats(float x, float width, float height) {
     ImGui::TextDisabled("PERFORMANCE");
     ImGui::Text("%.0f MLUPS", mlups_);
     ImGui::Text("%u steps / frame, %.1f ms GPU", running_ ? stepsPerFrame_ : 0u, simMs_);
-    ImGui::Text("%.1fM cells, %s", double(solver_.cells()) / 1e6, precisionName(precision_));
+    ImGui::Text("%.1fM cells, %s", double(solver_.totalCells()) / 1e6, precisionName(solver_.grid().precision));
+    if (solver_.levels() > 0)
+        ImGui::Text("%.1fM of them in %d finer grid%s", double(solver_.totalCells() - solver_.cells()) / 1e6,
+                    solver_.levels(), solver_.levels() > 1 ? "s" : "");
     ImGui::Text("%.0f FPS", ImGui::GetIO().Framerate);
     ImGui::Text("t = %s (%llu steps)", formatSi(double(solver_.t) * dt_, "s").c_str(),
                 (unsigned long long)solver_.t);
@@ -1002,7 +1112,7 @@ void App::drawStats(float x, float width, float height) {
     ImGui::Spacing();
     ImGui::TextDisabled("AERODYNAMICS");
     const double area = referenceArea();
-    const double frontal = std::max<uint32_t>(geometry_.frontalCells(), 1);
+    const double frontal = std::max(geometry_.frontalCells(), 1.0);
     const double q = 0.5 * u * u;
     const double cd = force_[0] / (q * area), cl = force_[1] / (q * area), cs = force_[2] / (q * area);
     const double qPhys = 0.5 * props_.rho * speed_ * speed_, aPhys = area * dx_ * dx_;
@@ -1023,14 +1133,18 @@ void App::drawStats(float x, float width, float height) {
     ImGui::TextDisabled("FLOW");
     ImGui::Text("Re requested  %s", formatSi(reRequested_, "").c_str());
     ImGui::Text("Re simulated  %s", formatSi(reSimulated_, "").c_str());
-    ImGui::Text("Mach  %.3f    tau  %.6f", mach_, solver_.flow.tau);
+    const bool gas = solver_.grid().gas;
+    if (gas) ImGui::Text("Mach  %.3f    gamma  %.2f", mach_, solver_.flow.gamma);
+    else     ImGui::Text("Mach  %.3f    tau  %.6f", mach_, solver_.flow.tau);
     // Dynamic pressure, and the temperature the flow reaches where it is
     // brought to rest (stagnation): T0 = T + V^2 / (2 cp).
     ImGui::Text("q %s   T0 %.1f C", formatSi(0.5 * props_.rho * speed_ * speed_, "Pa").c_str(),
                 ambient_.T + double(speed_) * speed_ / (2.0 * props_.cp) - 273.15);
     ImGui::Text("dx %s   dt %s", formatSi(dx_, "m").c_str(), formatSi(dt_, "s").c_str());
     ImGui::Text("Peak |u| = %.2f x inlet", stats_.maxU / std::max(u, 1e-6f));
-    ImGui::Text("Mean density %.4f", stats_.rhoMean);
+    // The compressible solver writes 3 (p - p_inf) where the other has rho - 1.
+    if (gas) ImGui::Text("Mean pressure %.4f of ambient", 1.f + (stats_.rhoMean - 1.f) / 3.f * solver_.flow.gamma * mach_ * mach_ / (u * u));
+    else     ImGui::Text("Mean density %.4f", stats_.rhoMean);
     if (!histResidual_.empty()) {
         std::vector<float> v(histResidual_.begin(), histResidual_.end());
         ImGui::PlotLines("##res", v.data(), int(v.size()), 0, "log10 residual", FLT_MAX, FLT_MAX, {-1, 60});
@@ -1039,8 +1153,9 @@ void App::drawStats(float x, float width, float height) {
     ImGui::Spacing();
     ImGui::TextDisabled("ACCURACY");
     const ImVec4 warn{1.f, 0.72f, 0.3f, 1.f};
-    if (body_.length < 32) ImGui::TextColored(warn, "%.0f cells across the body: forces\nneed >= 32 to be quantitative", body_.length);
-    else ImGui::Text("%.0f cells across the body", body_.length);
+    const float across = body_.length * solver_.fineScale();
+    if (across < 32) ImGui::TextColored(warn, "%.0f cells across the body: forces\nneed >= 32 to be quantitative", across);
+    else ImGui::Text("%.0f cells across the body", across);
     if (tauClamped_ && solver_.flow.smagorinsky == 0)
         ImGui::TextColored(warn, "Laminar: simulating Re %s, the most\nthis grid resolves without a turbulence\n"
                                  "model (Auto or LES for the full Re)", formatSi(reSimulated_, "").c_str());
@@ -1048,13 +1163,20 @@ void App::drawStats(float x, float width, float height) {
         ImGui::TextColored(warn, "Simulating Re %s: beyond it the\nmolecular viscosity is too small to\n"
                                  "represent; the LES eddy viscosity\ndominates, so results barely change",
                            formatSi(reSimulated_, "").c_str());
-    if (reSimulated_ > 2e4)
+    if (gas)
+        ImGui::TextColored(warn, "%s", mach_ < 0.3f
+            ? "Compressible solver below Mach 0.3:\nthe low-speed one is faster and more\naccurate here"
+            : "Compressible: shocks and pressure drag\nare good, friction and separation at\nhigh Re are rough (no turbulence model)");
+    else if (reSimulated_ > 2e4)
         ImGui::TextColored(warn, solver_.flow.wallModel
-            ? "High Re: wall model on; forces\ngood only for attached flow at\nsmall angles (2D airfoil test)"
+            ? "High Re: wall model on. Wing lift is good\nup to about 12 deg; drag is a rough guide\nbelow 128 cells along the chord"
             : "High Re: boundary layers are\nunresolved (no wall model); trust\ntrends and wakes, not absolute C_D");
     if (road_) ImGui::TextColored(warn, "Road: gaps under the body thinner\nthan 4 cells (%s) are closed",
-                                  formatSi(4.0 * dx_, "m").c_str());
-    if (mach_ > 0.3f) ImGui::TextColored(warn, "Mach %.2f: compressibility is not\nmodelled; results are incompressible", mach_);
+                                  formatSi(4.0 * dx_ / solver_.fineScale(), "m").c_str());
+    if (road_ && gas) ImGui::TextColored(warn, "Compressible: the road is frictionless");
+    if (mach_ > 0.3f && !gas && props_.gamma > 0)
+        ImGui::TextColored(warn, "Mach %.2f: this solver has no\ncompressibility%s", mach_,
+                           realtime_ ? " (real time)" : ";\nset Solver to Auto");
     if (!props_.warning.empty()) ImGui::TextColored(warn, "Fluid: %s", props_.warning.c_str());
     if (blockage > 0.1) ImGui::TextColored(warn, "Blockage %.0f%%: tunnel walls\ninflate the forces", 100 * blockage);
 
@@ -1102,12 +1224,21 @@ void App::drawViewport(float x, float width, float height) {
 
     // Colour range in lattice units, from the inlet speed and body size.
     const float u = solver_.flow.uIn, L = std::max(body_.length, 1.f);
+    const bool gas = solver_.grid().gas;
+    const float tInf = gas ? u * u / (solver_.flow.gamma * mach_ * mach_) : 1.f;     // p / rho of the wind
     if (autoRange_) {
         switch (view_.field) {
         case Field::Speed:      view_.lo = 0; view_.hi = 1.5f * u * std::min(rangeScale_, 4.f); break;
-        case Field::Pressure:   view_.hi = 0.5f * u * u * rangeScale_; view_.lo = -view_.hi; break;
+        case Field::Pressure:   view_.hi = (gas ? 0.8f : 0.5f) * u * u * rangeScale_; view_.lo = -view_.hi; break;
         case Field::Vorticity:  view_.hi = 12.f * u / L * rangeScale_; view_.lo = -view_.hi; break;
         case Field::QCriterion: view_.hi = 40.f * (u / L) * (u / L) * rangeScale_; view_.lo = -view_.hi; break;
+        case Field::Mach:       view_.lo = 0; view_.hi = 1.5f * mach_ * rangeScale_; break;
+        case Field::Temperature: {      // up to the stagnation temperature
+            const float rise = 0.5f * (solver_.flow.gamma - 1.f) * mach_ * mach_ * rangeScale_;
+            view_.lo = std::max(1.f - 0.3f * rise, 0.f) * tInf; view_.hi = (1.f + rise) * tInf;
+            break;
+        }
+        case Field::Schlieren:  view_.lo = 0; view_.hi = 0.4f * rangeScale_; break;
         }
     }
 
@@ -1118,7 +1249,9 @@ void App::drawViewport(float x, float width, float height) {
     const int n = 64;
     for (int i = 0; i < n; ++i) {
         const float t0 = float(i) / n, t1 = float(i + 1) / n;
-        const ImU32 c = view_.field == Field::Speed ? turboColour(t0) : divergingColour(t0);
+        const int grey = int(242 * std::exp(-3.f * t0));
+        const ImU32 c = view_.field == Field::Schlieren ? IM_COL32(grey, grey, grey, 255)
+                      : view_.field == Field::Speed || view_.field > Field::QCriterion ? turboColour(t0) : divergingColour(t0);
         dl->AddRectFilled({bar0.x + (bar1.x - bar0.x) * t0, bar0.y}, {bar0.x + (bar1.x - bar0.x) * t1, bar1.y}, c);
     }
     auto phys = [&](float v) -> std::string {
@@ -1130,11 +1263,14 @@ void App::drawViewport(float x, float width, float height) {
         case Field::Pressure:  return absolutePressure_ ? formatSi((ambient_.p + gauge) / 1000.0, "kPa")
                                                        : formatSi(gauge, "Pa");
         case Field::Vorticity: return formatSi(dt_ > 0 ? v / dt_ : 0, "1/s");
-        default:               return formatSi(dt_ > 0 ? v / (dt_ * dt_) : 0, "1/s^2");
+        case Field::QCriterion: return formatSi(dt_ > 0 ? v / (dt_ * dt_) : 0, "1/s^2");
+        case Field::Mach:        return formatSi(v, "");
+        case Field::Temperature: return formatSi(v / tInf * ambient_.T - 273.15, "C");
+        default:                 return formatSi(v * props_.rho / dx_, "kg/m^4");
         }
     };
     const char* names[] = {"Speed", absolutePressure_ ? "Pressure (absolute)" : "Pressure p - p_inf",
-                           "Vorticity (slice normal)", "Q-criterion"};
+                           "Vorticity (slice normal)", "Q-criterion", "Mach number", "Temperature", "Density gradient"};
     dl->AddText({bar0.x, bar0.y - 22}, IM_COL32(220, 222, 228, 255), names[int(view_.field)]);
     dl->AddText({bar0.x, bar1.y + 3}, IM_COL32(200, 202, 208, 255), phys(view_.lo).c_str());
     const std::string hi = phys(view_.hi);
@@ -1204,8 +1340,8 @@ void App::handleKeys() {
     if (ImGui::IsKeyPressed(ImGuiKey_V, false)) view_.mode3d ^= 1;
     if (ImGui::IsKeyPressed(ImGuiKey_H, false) || ImGui::IsKeyPressed(ImGuiKey_Home, false)) fitView();
     if (ImGui::IsKeyPressed(ImGuiKey_S, false)) snapshot();
-    const ImGuiKey fieldKeys[] = {ImGuiKey_1, ImGuiKey_2, ImGuiKey_3, ImGuiKey_4};
-    for (int i = 0; i < 4; ++i) if (ImGui::IsKeyPressed(fieldKeys[i], false)) view_.field = Field(i);
+    const ImGuiKey fieldKeys[] = {ImGuiKey_1, ImGuiKey_2, ImGuiKey_3, ImGuiKey_4, ImGuiKey_5, ImGuiKey_6, ImGuiKey_7};
+    for (int i = 0; i < (solver_.grid().gas ? 7 : 4); ++i) if (ImGui::IsKeyPressed(fieldKeys[i], false)) view_.field = Field(i);
     const float stepSize = io.KeyShift ? 10.f : 1.f;
     const auto& g = solver_.grid();
     const float axisLen = float(view_.axis == 0 ? g.nx : view_.axis == 1 ? g.ny : g.nz);
@@ -1235,6 +1371,7 @@ void App::loadMeshFile(const std::string& path) {
     }
     if (realtime_) { planRealtime(rtThroughput_); rebuildRequested_ = true; }
     body_.shape = Shape::Mesh;
+    wallModel_ = false;
     body_.pitch = body_.yaw = body_.roll = 0;
     placeOnRoad();
     geometryDirty_ = true;
@@ -1254,7 +1391,7 @@ void App::saveCapture(const std::string& path, uint32_t width, uint32_t height) 
     const double wall = glfwGetTime() - captureWall0_;
     if (wall > 0 && solver_.t > captureSteps0_)
         std::printf("sustained %.0f MLUPS over the second half, rendering included (%.0f steps/s, %.0f FPS)\n",
-                    double(solver_.cells()) * double(solver_.t - captureSteps0_) / wall * 1e-6,
+                    double(solver_.updatesPerStep()) * double(solver_.t - captureSteps0_) / wall * 1e-6,
                     double(solver_.t - captureSteps0_) / wall, 0.5 * captureFrames_ / wall);
 }
 

@@ -23,6 +23,7 @@ struct RenderParams {
     uint32_t  dims[4];
     uint32_t  image[4];
     glm::vec4 origin, right, up, forward, slice, range, bodyLo, bodyHi;
+    struct Level { uint32_t dims[4]; glm::vec4 origin, lo, hi; } level[Renderer::kLevels];
 };
 
 } // namespace
@@ -32,7 +33,10 @@ const char* fieldName(Field f) {
     case Field::Speed:      return "Velocity";
     case Field::Pressure:   return "Pressure";
     case Field::Vorticity:  return "Vorticity";
-    default:                return "Q-criterion";
+    case Field::QCriterion: return "Q-criterion";
+    case Field::Mach:       return "Mach number";
+    case Field::Temperature: return "Temperature";
+    default:                return "Density gradient";
     }
 }
 
@@ -132,14 +136,46 @@ void Renderer::record(VkCommandBuffer cmd, uint32_t slot, const Solver& solver, 
         p.up      = {u * perPixel, 0.f};
         p.forward = {f, 0.f};
     }
-    p.slice  = {float(v.axis), v.slice, solver.flow.uIn, 0.f};
-    p.range  = {v.lo, v.hi, 0.f, 0.f};
-    p.bodyLo = {bodyLo, 0.f};
+    p.slice  = {float(v.axis), v.slice, solver.flow.uIn, solver.flow.wallModel || g.gas ? 1.f : 0.f};
+    p.range  = {v.lo, v.hi, solver.flow.gamma, 0.f};
+
+    // Every grid, in the outer one's cells. A finer grid is drawn from one and a
+    // half outside cells into its box, where both have the neighbours they need.
+    gpu::Bindings b = ctx_->emptyBindings();
+    int levels = 0;
+    glm::vec3 at(0.f);
+    float cell = 1.f;
+    const Solver* s0 = nullptr;
+    for (const Solver* s1 = &solver; s1 && levels < kLevels; s0 = s1, s1 = s1->child(), ++levels) {
+        const auto& n = s1->grid();
+        auto& l = p.level[levels];
+        glm::vec3 lo(-0.5f), hi(float(n.nx) - 0.5f, float(n.ny) - 0.5f, float(n.nz) - 0.5f);
+        if (s0) {
+            const auto o = s0->childOrigin();
+            at += cell * glm::vec3(o[0], o[1], o[2]);
+            cell *= 0.5f;
+            const float in = 3.f;       // child cells
+            const bool road = solver.flow.ground, through = !n.farFieldZ;
+            lo += glm::vec3(in, road ? 0.f : in, through ? 0.f : in);
+            hi -= glm::vec3(in, in, through ? 0.f : in);
+        }
+        l.dims[0] = n.nx; l.dims[1] = n.ny; l.dims[2] = n.nz;
+        l.origin = {at, 1.f / cell};
+        l.lo = {at + cell * lo, 0.f};
+        l.hi = {at + cell * hi, 0.f};
+        b[size_t(2 * levels)] = s1->field().buf;
+        b[size_t(2 * levels + 1)] = s1->sdf().buf;
+    }
+    if (g.gas) { b[6] = solver.ddf(0).buf; b[7] = solver.ddf(4).buf; }
+    if (levels > 1) {
+        bodyLo = glm::max(bodyLo, glm::vec3(p.level[levels - 1].lo));
+        bodyHi = glm::min(bodyHi, glm::vec3(p.level[levels - 1].hi));
+    }
+    p.bodyLo = {bodyLo, float(levels - 1)};
     p.bodyHi = {bodyHi, 0.f};
     std::memcpy(s.params.map, &p, sizeof p);
     vmaFlushAllocation(ctx_->vma, s.params.alloc, 0, VK_WHOLE_SIZE);
 
-    gpu::Bindings b = solver.bindings();
     b[22] = s.params.buf;
     b[23] = s.pixels.buf;
     gpu::Context::computeBarrier(cmd);

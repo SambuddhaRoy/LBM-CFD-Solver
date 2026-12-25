@@ -24,43 +24,79 @@
 
 layout(local_size_x = 16, local_size_y = 16) in;
 
-layout(std430, set = 0, binding = 2) readonly buffer Sdf { float16_t sdf[]; };
-layout(std430, set = 0, binding = 3) readonly buffer Field { f16vec4 field[]; };   // rho-1, u
+// Binding 0 is the solver's array of 19 buffers, reused here: render field and
+// distance of each grid, the outer one first, then density and pressure of a
+// compressible run (which has one grid and FP32 storage).
+layout(std430, set = 0, binding = 0) readonly buffer Field { f16vec4 v[]; } F[8];    // rho-1, u
+layout(std430, set = 0, binding = 0) readonly buffer Sdf { float16_t v[]; } S[8];
+layout(std430, set = 0, binding = 0) readonly buffer State { float v[]; } G[8];
+
+struct Level {
+    uvec4 dims;       // cells
+    vec4  origin;     // cell (0,0,0) in the outer grid's cells; w: cells per outer cell
+    vec4  lo, hi;     // the part it draws, outer cells
+};
 layout(std430, set = 0, binding = 4) readonly buffer Params {
-    uvec4 dims;       // nx, ny, nz, mode (0 speed, 1 pressure, 2 vorticity, 3 Q)
+    uvec4 dims;       // nx, ny, nz, mode (0 speed, 1 pressure, 2 vorticity, 3 Q,
+                      //                   4 Mach, 5 temperature, 6 density gradient)
     uvec4 image;      // width, height, view, grid overlay
     vec4  origin;     // 2D: plane coords of the top-left corner, z = cells per pixel
                       // 3D: camera position
     vec4  right, up, forward;   // 3D: per-pixel ray increments and centre direction
-    vec4  slice;      // axis, position, inlet speed, -
-    vec4  range;      // colour range low, high
-    vec4  bodyLo, bodyHi;       // body bounds (padded) for sphere tracing
+    vec4  slice;      // axis, position, inlet speed, flow slips along the walls
+    vec4  range;      // colour range low, high; heat capacity ratio
+    vec4  bodyLo, bodyHi;       // body bounds (padded) for sphere tracing; w: finest grid
+    Level level[3];
 } P;
 layout(std430, set = 0, binding = 5) writeonly buffer Out { uint pixels[]; };
 
 const vec3 kBackground = vec3(0.075, 0.08, 0.095);
 const vec3 kBody       = vec3(0.80, 0.81, 0.83);
 
+// Positions are in the outer grid's cells everywhere below. L is the grid
+// sampled: the finest that holds the point.
 ivec3 N() { return ivec3(P.dims.xyz); }
-uint idx(ivec3 c) {
-    c = clamp(c, ivec3(0), N() - 1);
-    return (uint(c.z) * P.dims.y + uint(c.y)) * P.dims.x + uint(c.x);
+int L = 0;
+float scaleL() { return P.level[L].origin.w; }
+bool holds(int l, vec3 p) {
+    return all(greaterThanEqual(p, P.level[l].lo.xyz)) && all(lessThanEqual(p, P.level[l].hi.xyz));
 }
-vec4 cellField(ivec3 c) { return vec4(field[idx(c)]); }
+void pickLevel(vec3 p) {
+    L = int(P.bodyLo.w);
+    while (L > 0 && !holds(L, p)) --L;
+}
+vec3 toLevel(vec3 p) {
+    return clamp((p - P.level[L].origin.xyz) * scaleL(), vec3(0.0), vec3(P.level[L].dims.xyz) - 1.0);
+}
+uint idx(ivec3 c) {
+    const uvec3 d = P.level[L].dims.xyz;
+    c = clamp(c, ivec3(0), ivec3(d) - 1);
+    return (uint(c.z) * d.y + uint(c.y)) * d.x + uint(c.x);
+}
+// Constant indices into F and S: a GPU need not support any others.
+vec4 cellField(ivec3 c) {
+    const uint n = idx(c);
+    return vec4(L == 0 ? F[0].v[n] : L == 1 ? F[2].v[n] : F[4].v[n]);
+}
 
+// Distance to the body, which is on the finest grid only.
 float sdfAt(vec3 p) {
-    const vec3 q = clamp(p, vec3(0.0), vec3(N() - 1));
+    L = int(P.bodyLo.w);
+    if (L > 0 && !holds(L, p)) return 8.0;
+    const vec3 q = toLevel(p);
     const ivec3 c = ivec3(floor(q));
     const vec3 f = q - vec3(c);
     float s[8];
-    for (int k = 0; k < 8; ++k)
-        s[k] = float(sdf[idx(c + ivec3(k & 1, (k >> 1) & 1, k >> 2))]);
+    for (int k = 0; k < 8; ++k) {
+        const uint n = idx(c + ivec3(k & 1, (k >> 1) & 1, k >> 2));
+        s[k] = float(L == 0 ? S[1].v[n] : L == 1 ? S[3].v[n] : S[5].v[n]);
+    }
     return mix(mix(mix(s[0], s[1], f.x), mix(s[2], s[3], f.x), f.y),
-               mix(mix(s[4], s[5], f.x), mix(s[6], s[7], f.x), f.y), f.z);
+               mix(mix(s[4], s[5], f.x), mix(s[6], s[7], f.x), f.y), f.z) / scaleL();
 }
 
 vec3 sdfNormal(vec3 p) {
-    const vec2 e = vec2(0.75, 0.0);
+    const vec2 e = vec2(0.75 / P.level[int(P.bodyLo.w)].origin.w, 0.0);
     return normalize(vec3(sdfAt(p + e.xyy) - sdfAt(p - e.xyy),
                           sdfAt(p + e.yxy) - sdfAt(p - e.yxy),
                           sdfAt(p + e.yyx) - sdfAt(p - e.yyx)));
@@ -71,7 +107,7 @@ mat3 gradU(ivec3 c) {
     mat3 g;
     for (int i = 0; i < 3; ++i) {
         ivec3 e = ivec3(0); e[i] = 1;
-        g[i] = 0.5 * (cellField(c + e).yzw - cellField(c - e).yzw);
+        g[i] = 0.5 * scaleL() * (cellField(c + e).yzw - cellField(c - e).yzw);
     }
     return g;
 }
@@ -81,6 +117,20 @@ float cellValue(ivec3 c) {
     const uint mode = P.dims.w;
     if (mode == 0u) return length(cellField(c).yzw);
     if (mode == 1u) return cellField(c).x / 3.0;            // p - p0 = cs^2 (rho - 1)
+    if (mode == 4u || mode == 5u) {
+        const uint n = idx(c);
+        const float T = G[7].v[n] / G[6].v[n];              // p = rho T
+        return mode == 5u ? T : length(cellField(c).yzw) / sqrt(P.range.z * T);
+    }
+    if (mode == 6u) {
+        vec3 d;                                             // none across the wall
+        for (int i = 0; i < 3; ++i) {
+            ivec3 e = ivec3(0); e[i] = 1;
+            const ivec3 a = cellField(c + e) != vec4(0.0) ? c + e : c, b = cellField(c - e) != vec4(0.0) ? c - e : c;
+            d[i] = 0.5 * (G[6].v[idx(a)] - G[6].v[idx(b)]);
+        }
+        return length(d);
+    }
     const mat3 g = gradU(c);                                // g[i][j] = d u_j / d x_i
     if (mode == 2u) {
         // Vorticity component normal to the slice: signed, so the two senses
@@ -98,11 +148,26 @@ float cellValue(ivec3 c) {
     return q;
 }
 
+// Solid cells hold zeros. Next to the body that is the right speed under
+// no-slip, but no pressure, and not the speed the wall model gives the flow
+// there: in those cases only the fluid cells are interpolated.
 float sampleValue(vec3 p) {
-    const vec3 q = clamp(p, vec3(0.0), vec3(N() - 1));
+    const bool fluidOnly = P.dims.w == 1u || P.dims.w >= 4u || (P.dims.w == 0u && P.slice.w != 0.0);
+    pickLevel(p);
+    const vec3 q = toLevel(p);
     const ivec3 c = ivec3(floor(q));
     const vec3 f = q - vec3(c);
     float v[8];
+    if (fluidOnly) {
+        float sum = 0.0, ws = 0.0;
+        for (int k = 0; k < 8; ++k) {
+            const ivec3 o = ivec3(k & 1, (k >> 1) & 1, k >> 2);
+            const vec3 h = mix(1.0 - f, f, vec3(o));
+            const float w = h.x * h.y * h.z;
+            if (w > 0.0 && cellField(c + o) != vec4(0.0)) { sum += w * cellValue(c + o); ws += w; }
+        }
+        return ws > 0.0 ? sum / ws : 0.0;
+    }
     for (int k = 0; k < 8; ++k) v[k] = cellValue(c + ivec3(k & 1, (k >> 1) & 1, k >> 2));
     return mix(mix(mix(v[0], v[1], f.x), mix(v[2], v[3], f.x), f.y),
                mix(mix(v[4], v[5], f.x), mix(v[6], v[7], f.x), f.y), f.z);
@@ -131,7 +196,8 @@ vec3 diverging(float t) {
 
 vec3 colourOf(float v) {
     const float t = (v - P.range.x) / max(P.range.y - P.range.x, 1e-12);
-    return P.dims.w == 0u ? turbo(t) : diverging(t);
+    if (P.dims.w == 6u) return vec3(0.95 * exp(-3.0 * max(t, 0.0)));       // like a schlieren photograph
+    return P.dims.w == 0u || P.dims.w >= 4u ? turbo(t) : diverging(t);
 }
 
 uint pack(vec3 c) {
@@ -159,8 +225,11 @@ vec3 slicePixel(uvec2 px) {
     vec3 col = colourOf(sampleValue(p));
 
     // Lattice overlay once cells are big enough to see: lines on cell faces.
-    if (P.image.w != 0u && cpp < 1.0 / 12.0) {
-        const vec2 g = abs(fract(uv + 0.5) - 0.5) / cpp;     // pixels to nearest face
+    if (P.image.w != 0u && cpp * scaleL() < 1.0 / 12.0) {
+        const vec3 o = P.level[L].origin.xyz;
+        const int a = int(P.slice.x);
+        const vec2 o2 = a == 2 ? o.xy : a == 1 ? o.xz : o.zy;
+        const vec2 g = abs(fract((uv - o2) * scaleL() + 0.5) - 0.5) / (cpp * scaleL());     // pixels to nearest face
         const float line = 1.0 - clamp(min(g.x, g.y) - 0.5, 0.0, 1.0);
         col = mix(col, col * 0.6, line * 0.35);
     }
@@ -201,10 +270,11 @@ vec3 cameraPixel(uvec2 px) {
     if (bb.x <= bb.y) {
         float t = max(bb.x, dom.x);
         const float tEnd = min(min(bb.y, dom.y), tp);
-        for (int i = 0; i < 256 && t < tEnd; ++i) {
+        const float cell = 1.0 / P.level[int(P.bodyLo.w)].origin.w;
+        for (int i = 0; i < 512 && t < tEnd; ++i) {
             const float s = sdfAt(o + t * d);
-            if (s < 0.02) { tb = t; break; }
-            t += max(s, 0.05);
+            if (s < 0.02 * cell) { tb = t; break; }
+            t += max(s, 0.05 * cell);
         }
     }
 
@@ -213,9 +283,9 @@ vec3 cameraPixel(uvec2 px) {
         const vec3 n = sdfNormal(p);
         const float diff = max(dot(n, -d), 0.0);
         vec3 base = kBody;
-        if (P.dims.w == 1u) {
-            // Surface pressure, read one and a half cells out into the fluid.
-            const vec3 q = p + 1.5 * n;
+        if (P.dims.w == 1u || P.dims.w == 5u) {
+            // Surface pressure (or temperature), read one and a half cells out into the fluid.
+            const vec3 q = p + 1.5 * n / P.level[int(P.bodyLo.w)].origin.w;
             base = colourOf(sampleValue(q));
         }
         return base * (0.30 + 0.70 * diff);

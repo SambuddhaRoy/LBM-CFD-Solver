@@ -4,7 +4,7 @@
 //
 // Every compute kernel shares one pipeline layout: a push-descriptor set with
 //   binding 0  19 storage buffers (one per lattice direction)
-//   binding 1-5 one storage buffer each
+//   binding 1-6 one storage buffer each
 // plus 128 bytes of push constants. One layout means one bind helper and no
 // descriptor pools to manage; unused slots are filled with a dummy buffer.
 // ============================================================================
@@ -38,7 +38,7 @@ struct Buffer {
     VkDeviceSize  size  = 0;
 };
 
-constexpr uint32_t kSlots = 24;        // 19 DDF + 5 single bindings
+constexpr uint32_t kSlots = 25;        // 19 DDF + 6 single bindings
 using Bindings = std::array<VkBuffer, kSlots>;
 
 struct Kernel {

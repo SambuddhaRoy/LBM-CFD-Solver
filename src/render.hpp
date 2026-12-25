@@ -13,7 +13,8 @@
 
 namespace wt {
 
-enum class Field : int { Speed = 0, Pressure, Vorticity, QCriterion };
+// The last three need the compressible solver.
+enum class Field : int { Speed = 0, Pressure, Vorticity, QCriterion, Mach, Temperature, Schlieren };
 const char* fieldName(Field f);
 
 struct View {
@@ -37,6 +38,7 @@ struct View {
 class Renderer {
 public:
     static constexpr uint32_t kSlots = 2;
+    static constexpr int kLevels = 3;       // nested grids drawn, the outer one included
 
     void create(gpu::Context& ctx);
     void destroy();
