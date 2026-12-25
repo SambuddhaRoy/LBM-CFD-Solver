@@ -13,11 +13,15 @@ it while the simulation runs, and drag and lift are measured as you watch.
 
 ![Air speed around a sphere, with the controls on the left and measured forces on the right](docs/screenshots/sphere-velocity.png)
 
+It covers everything from a breeze to supersonic flow. Above Mach 0.3 it switches to a
+second solver that handles shocks and heating.
+
 Most flow simulation needs a mesh built around each shape before anything can
 run. This program uses the lattice Boltzmann method (LBM) instead: space is a
 regular grid of cells, and every cell repeatedly exchanges small packets of air
 with its neighbours. A new shape only changes which cells are solid, and the
-method suits GPUs well. On an RTX 5070 Ti the solver updates 8.5 to 9.3 billion
+method suits GPUs well. Smaller cells can be placed round the body only, where detail
+matters. On an RTX 5070 Ti the solver updates 8.5 to 9.3 billion
 cells per second.
 
 ## Quick start
@@ -35,7 +39,7 @@ cmake --build build --config Release
 ```
 
 Press `Space` to pause, `R` to restart the flow, `V` to switch between slice and
-3D view, and `1` to `4` to change what is drawn. Drop an STL, OBJ, glTF, FBX or
+3D view, and `1` to `7` to change what is drawn. Drop an STL, OBJ, glTF, FBX or
 PLY file on the window to test your own model.
 
 The code has only been built on Windows. All benchmarks used an NVIDIA card; on an AMD
@@ -53,12 +57,16 @@ on the 8-core CPU of the same computer. No result is corrected or tuned.
 | Sphere shedding vortices, Re 300, FP32 storage | drag within 0.2% of OpenFOAM | 321 s, OpenFOAM 6.6 h |
 | Steady NACA 0012 wing, Re 1000 | within 1.5% of OpenFOAM | 211 s, OpenFOAM 8 s |
 | Turbulent cylinder wake, Re 3900 | drag within 2.5% and base pressure within 7% of experiment, but the wake bubble is 27 to 40% too long | 16 min |
-| NACA 0012 wing, Re 6 million, wall model on | at 4 degrees, lift within 9% and drag within 12% of experiment; **at 10 degrees, lift up to 21% low and drag 1.5 to 2.1 times too high, depending on where the wing sits on the grid; stall too early** | 10 min |
+| NACA 0012 wing, Re 6 million, wall model on | lift within 6% of experiment from 2 to 17 degrees; drag 3% high at 0 degrees and up to 34% high above; **stall comes out too weak** | 2 to 3 min per angle |
+| Shock waves: wedges at Mach 2 to 4 | shock angle within 0.25 degrees, pressure within 2% of theory | seconds |
+| Sphere, Mach 1.5 to 3 | drag within 4% of published values | 30 s |
+| NACA 0012 wing, Mach 1.2 | lift within 4% and drag within 3% of published inviscid results | 30 s |
+| NACA 0012 wing, Mach 0.8 | lift within 7%, but **drag about 50% high** | 3 min |
 
 In short:
 
-- **Good for** unsteady flow at low and moderate Reynolds number, wakes, and
-  comparing shapes.
+- **Good for** unsteady flow at low and moderate Reynolds number, wakes, shock
+  waves, and comparing shapes.
 - **Not good for** absolute drag of streamlined bodies at full scale, such as a
   real wing or car. The layer of air near the surface is far thinner than a
   cell there.
@@ -93,7 +101,10 @@ WindTunnel --selftest             GPU results against a CPU reference
 WindTunnel --validate laminar     flows with exact solutions
 WindTunnel --validate bluff       cylinder and sphere against published values
 WindTunnel --validate turbulent   cylinder at Re 3900 (about 15 minutes)
-WindTunnel --validate stability   default tunnel from 1 to 300 m/s
+WindTunnel --validate stability   default tunnel from 1 to 1700 m/s
+WindTunnel --validate refine      finer grids against an exact solution
+WindTunnel --validate gas         compressible solver against exact solutions
+WindTunnel --validate gasbodies   cylinder and sphere from Mach 0.2 to 3
 WindTunnel --bench                throughput
 WindTunnel --help                 every option
 ```

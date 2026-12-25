@@ -20,7 +20,8 @@ Case names in `naca0012.csv` (`cN` is N cells per chord):
 | `re1000_c128_box` | larger tunnel, 36 x 30 chords |
 | `short_cN_tS_A` | 4 degrees, S to settle and A averaged |
 | `re6e6_2d`, `re6e6_3d` | Re 6 million, LES without the wall model |
-| `re6e6_wm_2d` | with the wall model |
+| `re6e6_wm_2d` | with the wall model, tunnel 12 x 10 chords, wing 5 chords behind the inlet (`WT_BOX=12,10 WT_UP=5`); 256 cells: 20 convective times to settle, then 10 averaged up to 12 degrees, 30 + 15 above; 128 cells: 30 + 15; 48 cells: 40 + 20 |
+| `..._box24x20` | tunnel 24 x 20 chords, wing 8 chords behind the inlet |
 | `..._dyD` | airfoil D cells off its usual height on the grid row (usual: 0.3; -0.5 and 0 are symmetric) |
 | `lam_medium` | OpenFOAM, Re 1000, time-dependent (`pimpleFoam`), 134k cells |
 | `lams_coarse`, `_medium`, `_fine` | OpenFOAM, Re 1000, steady (`simpleFoam`), 38k, 134k, 512k cells |
