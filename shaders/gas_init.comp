@@ -1,0 +1,25 @@
+#version 460
+// gas_init.comp — start of a compressible run (gas.comp): the wind everywhere,
+// slowed to rest towards the body, which spares the first steps a near-vacuum
+// behind it.
+#define STORE 0
+#include "lattice.glsl"
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 1) readonly buffer Flags { uint8_t flags[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Sdf { float16_t sdf[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer Field { f16vec4 field[]; };
+
+void main() {
+    const uint n = cellIndex();
+    if (n >= cellCount()) return;
+    const bool solid = (uint(flags[n]) & FLAG_SOLID) != 0u;
+    const vec3 u = solid ? vec3(0.0) : pc.uin.xyz * clamp(float(sdf[n]) / 6.0, 0.0, 1.0);
+    const float a = pc.uin.x / pc.vortex.y, p = a * a / pc.vortex.x;
+    [[unroll]] for (uint bank = 0u; bank < 10u; bank += 5u) {
+        F[bank].v[n] = 1.0;
+        F[bank + 1u].v[n] = u.x; F[bank + 2u].v[n] = u.y; F[bank + 3u].v[n] = u.z;
+        F[bank + 4u].v[n] = p;
+    }
+    field[n] = f16vec4(0.0, u);
+}

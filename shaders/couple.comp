@@ -1,0 +1,153 @@
+#version 460
+// couple.comp — the three transfers between a grid and the finer one inside it
+// (see nest.glsl). PASS 0 restrict, 1 extract, 2 prolong.
+#include "lattice.glsl"
+#include "nest.glsl"
+layout(local_size_x = 256) in;
+
+#if PASS != 2
+#include "stream.glsl"
+// Density, velocity and sigma = P / tau of the cell the bindings describe.
+Macro cellMacro(uvec3 p) {
+    const Nbr b = neighbourhood(p);
+    const uint fl = uint(flags[b.n]);
+    const bool road = (pc.faces & 8u) != 0u && p.y == 1u;
+    const uint solid = (fl & FLAG_WALL) != 0u ? wallLinks(b) : 0u;
+    vec3 fin = vec3(0.0);
+    const Moments m = streamIn(b, (pc.t & 1u) != 0u, solid, road, fin);
+    const float rho = 1.0 + m.rhom1;
+    const vec3 u = m.mom / rho;
+    const vec4 P0 = vec4(m.sxx - rho*u.x*u.x - m.rhom1/3.0, m.syy - rho*u.y*u.y - m.rhom1/3.0,
+                         m.szz - rho*u.z*u.z - m.rhom1/3.0, m.sxy - rho*u.x*u.y);
+    const vec2 P1 = vec2(m.syz - rho*u.y*u.z, m.sxz - rho*u.x*u.z);
+    float tau = pc.tau0;
+    if (pc.smag2 > 0.0) {   // as in step.comp
+        const float Q = sqrt(dot(P0.xyz, P0.xyz) + 2.0*(P0.w*P0.w + dot(P1, P1)));
+        tau = 0.5 * (pc.tau0 + sqrt(pc.tau0*pc.tau0 + 25.45584412 * pc.smag2 * Q / rho));
+    }
+    if (road) tau = max(tau, 0.55);
+    return Macro(vec4(m.rhom1, u), P0 / tau, vec4(P1 / tau, 0.0, 0.0));
+}
+#endif
+
+#if PASS != 0
+// Shell buffer: six slabs four cells thick round the child's box, each two
+// cells wider than the box along its other axes.
+#if PASS == 2
+layout(std430, set = 0, binding = 5) readonly buffer Shell { vec4 shell[]; };
+#endif
+struct Slabs { ivec3 lo, d; };          // the box with its rim, parent cells
+Slabs slabs(Box b, uint kind) {
+    const ivec3 rim = ivec3(2, 2, (kind & NEST_ZFULL) != 0u ? 0 : 2);
+    return Slabs(b.lo - rim, b.hi - b.lo + 1 + 2 * rim);
+}
+uint shellIndex(uint side, ivec3 q, ivec3 d) {   // q relative to Slabs.lo; side 0..5 = x-,x+,y-,y+,z-,z+
+    const uint a = uint(4*d.y*d.z), c = uint(4*d.x*d.z), e = uint(4*d.x*d.y);
+    if (side < 2u) return side*a + uint(((q.z*d.y + q.y)*4) + (side == 0u ? q.x : q.x - d.x + 4));
+    if (side < 4u) return 2u*a + (side - 2u)*c + uint((q.z*d.x + q.x)*4 + (side == 2u ? q.y : q.y - d.y + 4));
+    return 2u*(a + c) + (side - 4u)*e + uint((q.y*d.x + q.x)*4 + (side == 4u ? q.z : q.z - d.z + 4));
+}
+#endif
+
+#if PASS == 0
+// Bindings and pc: the child, except pc.nest.xyz = the parent's cover box and
+// pc.aux.x = where the ring starts in the parent's `imposed`.
+void main() {
+    const uint s = cellIndex();
+    const Box ring = coverBox();
+    if (s >= faceSlots(ring.hi - ring.lo + 1)) return;
+    const uint kind = pc.aux.y;
+    const ivec3 p = faceCell(s, ring);
+    ivec3 f = 2 * (p - childBox(kind).lo);
+    if ((kind & NEST_ROAD) != 0u) f.y -= 1;
+    if (f.y < 1 && (kind & NEST_ROAD) != 0u) return;           // the road itself
+    const int axes = (kind & NEST_2D) != 0u ? 2 : 3, kn = 1 << axes;
+    if (axes == 2) f.z = 0;
+    // The plain mean of the cells inside this one is off by h^2/32 lap(u). The
+    // grids overlap by three cells only, so that offset would bend the gradient
+    // across the overlap by O(h) and the whole scheme would be first order (it
+    // damped a vortex 0.35 % too fast at 128 cells). Taking off an eighth of the
+    // difference to the mean one cell further out along each axis cancels it.
+    vec4 a = vec4(0.0), b = vec4(0.0), c = vec4(0.0);
+    float inner = 1.0;
+    for (int axis = axes - 1; axis >= -1; --axis) {
+        const bool out_ = axis >= 0;
+        if (axis == 1 && f.y == 1 && (kind & NEST_ROAD) != 0u) continue;       // road below
+        if (out_) inner += 0.125;
+        const float w = (out_ ? -0.125 : inner) / float(kn);
+        for (int k = 0; k < kn; ++k) {
+            ivec3 o = ivec3(k & 1, (k >> 1) & 1, k >> 2);
+            if (out_) o[axis] = 3 * o[axis] - 1;
+            ivec3 q = f + o;
+            if ((kind & NEST_ZFULL) != 0u) q.z = (q.z + int(pc.Nz)) % int(pc.Nz);
+            const Macro m = cellMacro(uvec3(q));
+            a += w * vec4(m.a.x, (1.0 + m.a.x) * m.a.yzw); b += w * m.b; c += w * m.c;
+        }
+    }
+    imposed[pc.aux.x + 3u*s]      = vec4(a.x, a.yzw / (1.0 + a.x));
+    imposed[pc.aux.x + 3u*s + 1u] = 2.0 * b;                   // strain per step doubles
+    imposed[pc.aux.x + 3u*s + 2u] = 2.0 * c;
+}
+#elif PASS == 1
+// Bindings and pc: the parent; `imposed` is the shell buffer here.
+void main() {
+    uint s = cellIndex();
+    const uint kind = pc.aux.y;
+    const Slabs S = slabs(childBox(kind), kind);
+    const uint a = uint(4*S.d.y*S.d.z), c = uint(4*S.d.x*S.d.z), e = uint(4*S.d.x*S.d.y);
+    const uint s0 = s;
+    ivec3 q;
+    if (s < 2u*a) { const uint side = s / a; s -= side*a;
+        q = ivec3(int(s & 3u) + (side == 0u ? 0 : S.d.x - 4), int(s >> 2u) % S.d.y, int(s >> 2u) / S.d.y); }
+    else if (s < 2u*(a + c)) { s -= 2u*a; const uint side = s / c; s -= side*c;
+        q = ivec3(int(s >> 2u) % S.d.x, int(s & 3u) + (side == 0u ? 0 : S.d.y - 4), int(s >> 2u) / S.d.x); }
+    else if (s < 2u*(a + c + e) && (kind & NEST_ZFULL) == 0u) { s -= 2u*(a + c); const uint side = s / e; s -= side*e;
+        q = ivec3(int(s >> 2u) % S.d.x, int(s >> 2u) / S.d.x, int(s & 3u) + (side == 0u ? 0 : S.d.z - 4)); }
+    else return;
+    const ivec3 p = S.lo + q;
+    if (p.y < ((kind & NEST_ROAD) != 0u ? 1 : 0)) return;
+    const Macro m = cellMacro(uvec3(p));
+    imposed[3u*s0] = m.a; imposed[3u*s0 + 1u] = m.b; imposed[3u*s0 + 2u] = m.c;
+}
+#else
+// pc: the child, except pc.nest.xyz = the parent's cover box; pc.aux.x = where to
+// write in the child's `imposed`; pc.aux.z = the parent's lowest usable row.
+void lagrange(float x, out vec4 w) {    // cubic through nodes 0..3
+    w = vec4(-(x-1.0)*(x-2.0)*(x-3.0)/6.0, x*(x-2.0)*(x-3.0)/2.0, -x*(x-1.0)*(x-3.0)/2.0, x*(x-1.0)*(x-2.0)/6.0);
+}
+void main() {
+    const uint s = cellIndex();
+    const ivec3 dims = ivec3(pc.Nx, pc.Ny, pc.Nz);
+    const uint kind = pc.aux.y;
+    const Box all_ = Box(ivec3(0), dims - 1);
+    const uint total = (kind & NEST_ZFULL) != 0u ? 2u * uint(dims.y*dims.z + dims.x*dims.z) : faceSlots(dims);
+    if (s >= total) return;
+    const ivec3 f = faceCell(s, all_);
+    const Box box = childBox(kind);
+    const Slabs S = slabs(box, kind);
+    vec3 x = vec3(box.lo) - 0.25 + 0.5 * vec3(f);              // position in parent cells
+    if ((kind & NEST_ROAD) != 0u) x.y += 0.5;
+    if ((kind & NEST_2D) != 0u) x.z = 0.0;
+    ivec3 i0 = ivec3(floor(x)) - 1;
+    if ((kind & NEST_ROAD) != 0u) i0.y = max(i0.y, 1);         // one-sided next to the road
+    vec4 wx, wy, wz;
+    lagrange(x.x - float(i0.x), wx); lagrange(x.y - float(i0.y), wy); lagrange(x.z - float(i0.z), wz);
+    const uint side = f.x == 0 ? 0u : f.x == dims.x - 1 ? 1u : f.y == 0 ? 2u : f.y == dims.y - 1 ? 3u : f.z == 0 ? 4u : 5u;
+    if (side == 2u && (kind & NEST_ROAD) != 0u) return;
+    const int kz = (kind & NEST_2D) != 0u ? 1 : 4;
+    vec4 a = vec4(0.0), b = vec4(0.0), c = vec4(0.0);
+    for (int k = 0; k < kz; ++k)
+        for (int j = 0; j < 4; ++j)
+            for (int i = 0; i < 4; ++i) {
+                ivec3 q = i0 + ivec3(i, j, k) - S.lo;
+                if (kz == 1) q.z = 0;
+                else if ((kind & NEST_ZFULL) != 0u) q.z = (q.z + S.d.z) % S.d.z;
+                const float w = wx[i] * wy[j] * (kz == 1 ? 1.0 : wz[k]);
+                const uint n = 3u * shellIndex(side, q, S.d);
+                a += w * shell[n]; b += w * shell[n + 1u]; c += w * shell[n + 2u];
+            }
+    imposed[pc.aux.x + 3u*s] = a;
+    imposed[pc.aux.x + 3u*s + 1u] = 0.5 * b;                   // strain per step halves
+    imposed[pc.aux.x + 3u*s + 2u] = 0.5 * c;
+}
+#endif

@@ -37,3 +37,4 @@ benchmark_output/
 temp_models/
 build_log.txt
 debug_log.txt
+__pycache__/

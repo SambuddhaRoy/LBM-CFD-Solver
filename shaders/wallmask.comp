@@ -1,0 +1,25 @@
+#version 460
+// wallmask.comp — mark fluid cells that touch a solid. Only these cells take
+// the bounce-back path in step.comp, so the rest never read neighbour flags.
+// Also marks the cells within 4.5 cells of the body (FLAG_NEAR), whose
+// velocity the wall model samples (stream.glsl).
+#include "lattice.glsl"
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 1) buffer Flags { uint8_t flags[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Sdf { float16_t sdf[]; };
+
+void main() {
+    const uint n = cellIndex();
+    if (n >= cellCount()) return;
+    const uint fl = uint(flags[n]);
+    if ((fl & (FLAG_SOLID | FLAG_EQ | FLAG_OUTLET | 192u)) != 0u) return;   // 192: coupled to another grid (nest.glsl)
+    const Nbr b = neighbourhood(coords(n));
+    bool touch = false;
+    [[unroll]] for (uint q = 1u; q < 19u; ++q)
+        touch = touch || (uint(flags[nb(b, q)]) & FLAG_SOLID) != 0u;
+    // Only the WALL and NEAR bits of this byte change; the SOLID bits other
+    // threads read here are stable during this pass.
+    const uint near = touch || float(sdf[n]) < 4.5 ? FLAG_NEAR : 0u;
+    flags[n] = uint8_t((fl & ~(FLAG_WALL | FLAG_NEAR)) | (touch ? FLAG_WALL : 0u) | near);
+}

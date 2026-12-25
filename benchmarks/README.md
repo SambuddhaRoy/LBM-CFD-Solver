@@ -1,0 +1,65 @@
+# Benchmark data and scripts
+
+The results behind [docs/validation.md](../docs/validation.md) and the paper.
+
+## Results
+
+| File | Contents |
+|---|---|
+| `results/naca0012.csv` | NACA 0012 lift, drag, r.m.s. lift, Strouhal number and wall time, this solver and OpenFOAM |
+| `results/xfoil/` | XFOIL polars at Re 6 million: transition forced at 5% chord (`polar_0.05.txt`) and free (`polar_1.0.txt`) |
+| `results/throughput.csv` | every throughput run, this solver and FluidX3D |
+
+Case names in `naca0012.csv` (`cN` is N cells per chord):
+
+| Case | Meaning |
+|---|---|
+| `re1000_cN_t40` | Re 1000, 20 convective times to settle, 20 averaged |
+| `re1000_c128` | same with 40 + 30 |
+| `re1000_cN_fp32` | same as `_t40` in 32-bit storage |
+| `re1000_c128_box` | larger tunnel, 36 x 30 chords |
+| `short_cN_tS_A` | 4 degrees, S to settle and A averaged |
+| `re6e6_2d`, `re6e6_3d` | Re 6 million, LES without the wall model |
+| `re6e6_wm_2d` | with the wall model, tunnel 12 x 10 chords, wing 5 chords behind the inlet (`WT_BOX=12,10 WT_UP=5`); 256 cells: 20 convective times to settle, then 10 averaged up to 12 degrees, 30 + 15 above; 128 cells: 30 + 15; 48 cells: 40 + 20 |
+| `..._box24x20` | tunnel 24 x 20 chords, wing 8 chords behind the inlet |
+| `..._dyD` | airfoil D cells off its usual height on the grid row (usual: 0.3; -0.5 and 0 are symmetric) |
+| `lam_medium` | OpenFOAM, Re 1000, time-dependent (`pimpleFoam`), 134k cells |
+| `lams_coarse`, `_medium`, `_fine` | OpenFOAM, Re 1000, steady (`simpleFoam`), 38k, 134k, 512k cells |
+| `sst_449` | OpenFOAM, Re 6 million, k-omega SST, NASA 449 x 129 grid |
+
+The Strouhal number means something only where the flow sheds vortices. Ignore it
+where `cl_rms` is small.
+
+## Running them again
+
+**This solver.** Set the case with environment variables, then run the airfoil suite.
+For example, Re 1000 at 128 cells per chord:
+
+```sh
+WT_RE=1000 WT_FLOW=laminar WindTunnel --validate airfoil --diameter 128 > run.txt
+python collect.py lbm run.txt
+```
+
+`WT_FLOW=laminar` turns the turbulence model off, as in all the Re 1000 runs. `WT_AOA`, `WT_TCONV`, `WT_SPAN`, `WT_BOX` and `WT_WALL` set the angles, times, span,
+tunnel size and wall model. They are described above `airfoilSuite` in
+[`src/validate.cpp`](../src/validate.cpp).
+
+**OpenFOAM** (`openfoam/`). Needs Docker with the `opencfd/openfoam-default:2506`
+image, and gmsh in WSL.
+
+| Script | Use |
+|---|---|
+| `prepare.sh` | make the airfoil cases and mesh |
+| `prepare_tmr.sh` | make the cases on a [NASA grid](https://tmbwg.github.io/turbmodels/naca0012_grids.html) |
+| `run.sh` | run every case in a folder |
+| `sphere.py`, `sphere_run.sh` | make and run the sphere |
+
+**XFOIL and FluidX3D.** `xfoil_polars.sh` and `fluidx3d_bench.sh`.
+
+**Flow fields.** `WT_DUMP=PREFIX` writes the final flow field of an airfoil or sphere
+run. `fields.py` plots it beside an OpenFOAM plane, and `schematic.py` draws the
+paper's schematic.
+
+**Figures.** `figures.py` draws the figures from `results/naca0012.csv` and `results/xfoil/`. It also needs
+the Ladson and CFL3D data files from the
+[NASA Turbulence Modeling Resource](https://tmbwg.github.io/turbmodels/naca0012_val.html).

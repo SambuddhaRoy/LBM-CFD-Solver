@@ -1,0 +1,72 @@
+#version 460
+// classify.comp — derive cell types from the signed distance field after the
+// geometry changed (load, move, rotate), without restarting the flow.
+//
+// A cell the body has just uncovered is revived at rest equilibrium, written
+// as step t-1 would have stored it. Its neighbours wrote their populations
+// towards it during t-1 regardless (Esoteric-Pull always stores every link),
+// so it starts from their real outgoing populations. A cell the body has just
+// covered needs nothing: neighbours bounce back off the slots they wrote.
+//
+// pc.faces: bit 0 = Y faces are far field, bit 1 = Z faces (else periodic),
+// bit 2 = X periodic (no inlet / outlet; used by test flows), bit 3 = moving
+// ground: the row y = 0 is a solid road (see streamIn in stream.glsl).
+#include "lattice.glsl"
+#include "nest.glsl"
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 1) buffer Flags { uint8_t flags[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Sdf { float16_t sdf[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer Field { f16vec4 field[]; };
+
+void main() {
+    const uint n = cellIndex();
+    if (n >= cellCount()) return;
+    const uvec3 p = coords(n);
+
+    uint face = 0u;
+    if ((pc.faces & 4u) == 0u) {
+        if (p.x == 0u) face = FLAG_EQ;
+        else if (p.x + 1u == pc.Nx) face = FLAG_OUTLET;
+    }
+    if ((pc.faces & 1u) != 0u && (p.y == 0u || p.y + 1u == pc.Ny)) face = FLAG_EQ;
+    if ((pc.faces & 2u) != 0u && (p.z == 0u || p.z + 1u == pc.Nz)) face = FLAG_EQ;
+
+    const bool wasSolid = (uint(flags[n]) & FLAG_SOLID) != 0u;
+    const bool road = (pc.faces & 8u) != 0u && p.y == 0u;
+    if ((pc.faces & 16u) != 0u) {       // child grid: its faces take the parent's state
+        const bool zFull = (pc.faces & 2u) == 0u;
+        face = p.x == 0u || p.x + 1u == pc.Nx || p.y == 0u || p.y + 1u == pc.Ny
+            || (!zFull && (p.z == 0u || p.z + 1u == pc.Nz)) ? FLAG_GHOST : 0u;
+    }
+    const Box cov = coverBox();
+    if (cov.hi.x > 0 && !road && all(greaterThanEqual(ivec3(p), cov.lo)) && all(lessThanEqual(ivec3(p), cov.hi))) {
+        // Ring on the coupled sides, switched off inside. A side on the road or
+        // spanning the tunnel is not coupled.
+        const bool ring = int(p.x) == cov.lo.x || int(p.x) == cov.hi.x || int(p.y) == cov.hi.y
+            || (int(p.y) == cov.lo.y && (pc.faces & 8u) == 0u)
+            || ((int(p.z) == cov.lo.z || int(p.z) == cov.hi.z) && (pc.aux.y & NEST_ZFULL) == 0u);
+        flags[n] = uint8_t(ring ? FLAG_COVER : FLAG_OFF);
+        field[n] = f16vec4(0.0);
+        return;
+    }
+    // Under the wall model a cell is solid only once its centre is WM_SLIVER deep.
+    // A centre barely inside the surface makes a spike one cell high: at the
+    // suction peak it set off ringing (Cp -14 beside +1) that thickened the
+    // boundary layer, and as the last cell of a sharp trailing edge it let the
+    // flow turn round the edge. Either cost up to a fifth of the lift, depending
+    // on where the airfoil sat on the grid. Links to such a cell from outside
+    // put the wall at its centre, at most WM_SLIVER off. Sheets thinner than
+    // twice that disappear.
+    const float WM_SLIVER = 0.2;
+    const float depth = pc.wallModel != 0u ? WM_SLIVER : 0.0;
+    const bool solid = road || (face == 0u && float(sdf[n]) < -depth);   // pockets on the road: pinch.comp
+
+    if (wasSolid && !solid && (pc.faces & 32u) == 0u) {     // gas.comp keeps solid cells filled itself
+        float f[19];
+        equilibrium(0.0, vec3(0.0), f);
+        storeAll(neighbourhood(p), (pc.t & 1u) == 0u, f);
+    }
+    if (solid) field[n] = f16vec4(0.0);
+    flags[n] = uint8_t(solid ? FLAG_SOLID : face);
+}
