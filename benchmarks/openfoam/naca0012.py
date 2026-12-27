@@ -167,7 +167,10 @@ purgeWrite 1; writeFormat binary; runTimeModifiable false;
 """
     w(f"{d}/system/controlDict", "dictionary", "controlDict", ctrl + fc)
     div = ("bounded Gauss linearUpwind grad(U)" if steady else "Gauss linearUpwind grad(U)")
-    turb = "div(phi,k) bounded Gauss linearUpwind grad(k); div(phi,omega) bounded Gauss linearUpwind grad(omega);" if sst else ""
+    # First-order convection of k and omega, as CFL3D runs its SST results. Second order
+    # (linearUpwind) gave C_D 0.0070 at 0 deg on 449x129 against their 0.0081 (first order:
+    # 0.0080), and another solution altogether (0.026) on 897x257 (first order: 0.0081).
+    turb = "div(phi,k) bounded Gauss upwind; div(phi,omega) bounded Gauss upwind;" if sst else ""
     w(f"{d}/system/fvSchemes", "dictionary", "fvSchemes", f"""ddtSchemes {{ default {'steadyState' if steady else 'backward'}; }}
 gradSchemes {{ default Gauss linear; grad(U) cellLimited Gauss linear 1; }}
 divSchemes {{ default none; div(phi,U) {div}; {turb}

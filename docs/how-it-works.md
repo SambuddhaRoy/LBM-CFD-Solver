@@ -31,7 +31,7 @@ including the viscosity (tau - 1/2) / 3 and the terms that are left over.
 | Collision | recursive regularized BGK [1], which filters out noise that otherwise makes low-viscosity runs unstable |
 | Turbulence | Smagorinsky model with constant 0.12, switched on when Re > (2N)^(4/3) for a body N cells long |
 | Walls | interpolated bounce-back [2], so a curved wall sits at its true position between cells |
-| Wall model | optional; on by default for the wing in the app, off otherwise: Spalding's law of the wall [3] through a sliding wall, corrected for wall curvature, with Prandtl's mixing length above it and the net mass flux through the body held at zero |
+| Wall model | optional; on by default for the wing in the app, off otherwise: Spalding's law of the wall [3] near the wall and Prandtl's mixing length above it, through a sliding wall, corrected for wall curvature. The mass flux through the wall is held at zero around every wall cell |
 | Inlet and sides | fixed wind speed; the sides can also be periodic |
 | Outlet | fixed pressure, no backflow, and a damping zone over the last 16 cells |
 | Forces | momentum exchanged at the wall [4], in gauge pressure |

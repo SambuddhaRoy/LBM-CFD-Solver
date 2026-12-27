@@ -64,16 +64,17 @@ def main(results, ladson_path, cfl3d_path, out, xfoil_dir=None):
 
     # Re 1000: both solvers, same window
     fig, axs = plt.subplots(1, 2, figsize=(6.6, 2.6), gridspec_kw={"wspace": 0.3})
-    s = [("re1000_c256_t40.txt", "LBM, 256 cells/chord", LBM, "o"),
-         ("re1000_c128_t40.txt", "LBM, 128 cells/chord", LBM, "s"),
-         ("lam_medium", "OpenFOAM, 134k cells", OF, "^")]
+    s = [("re1000_c128_fp32.txt", "LBM, 128 cells/chord", LBM, "s", "-"),
+         ("re1000_c256_fp32.txt", "LBM, 256 cells/chord", LBM, "o", "none"),
+         ("lam_medium", "OpenFOAM, 134k cells", OF, "^", "-"),
+         ("lamt_fine", "OpenFOAM, 512k cells", OF, "v", "none")]
     s = [x for x in s if x[0] in runs]
-    # A second LBM resolution is dashed in the same hue, not a new colour.
+    # The finer grids, run at a few angles only: open markers in the same hue.
     for ax, key, yl in ((axs[0], "cl", "$C_L$"), (axs[1], "cd", "$C_D$")):
-        for case, label, color, marker in s:
+        for case, label, color, marker, ls in s:
             r = runs[case]
-            ls = "--" if case == "re1000_c128_t40.txt" and "re1000_c256_t40.txt" in runs else "-"
-            ax.plot([p["aoa"] for p in r], [p[key] for p in r], color=color, marker=marker, ls=ls, label=label)
+            ax.plot([p["aoa"] for p in r], [p[key] for p in r], color=color, marker=marker, ls=ls, label=label,
+                    **({"mfc": "none", "ms": 7} if ls == "none" else {}))
         # No XFOIL here: at Re 1000 its answer depends on the starting angle (paper, Section 9.2).
         k = 1 if key == "cl" else 2
         ax.plot([FLUENT_RE1000[0]], [FLUENT_RE1000[k]], ls="none", marker="D", mfc="white", mec=REF, ms=5,
@@ -95,7 +96,7 @@ def main(results, ladson_path, cfl3d_path, out, xfoil_dir=None):
         if xf:
             ax.plot([r[0] for r in xf], [r[k] for r in xf], ls=":", color=REF, lw=1.0,
                     label="XFOIL, transition at 5% chord")
-        for case, label, color, marker in (("sst_449", "OpenFOAM, k-$\\omega$ SST", OF, "^"),
+        for case, label, color, marker in (("sst_449u", "OpenFOAM, k-$\\omega$ SST", OF, "^"),
                                            ("re6e6_wm_2d_c256.txt", "LBM, LES + wall model, 2D, 256 cells/chord", WM, "D"),
                                            ("re6e6_3d_c128.txt", "LBM, LES, 3D, 128 cells/chord", LBM, "s"),
                                            ("re6e6_2d_c256.txt", "LBM, LES, 2D, 256 cells/chord", LBM, "o")):
@@ -119,7 +120,7 @@ def main(results, ladson_path, cfl3d_path, out, xfoil_dir=None):
     ladders = (("LBM, 32-bit storage (FP32)", LBM, "o", "-",
                 [(c, f"re1000_c{c}_fp32.txt") for c in (48, 64, 96, 128, 256)]),
                ("LBM, 16-bit storage (FP16C)", LBM, "s", "--",
-                [(c, f"re1000_c{c}_t40.txt") for c in (64, 128, 256)]),
+                [(c, f"re1000_c{c}_fp16c.txt") for c in (64, 128, 256)]),
                ("OpenFOAM, steady", OF, "^", "-", [(100, "lams_coarse"), (200, "lams_medium"), (400, "lams_fine")]))
     for ax, key, yl in ((axs[0], "cl", r"$C_L$ deviation [%]"), (axs[1], "cd", r"$C_D$ deviation [%]")):
         ax.axhline(0, color=REF, lw=0.8)

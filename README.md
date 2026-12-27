@@ -48,16 +48,18 @@ integrated GPU the self-test passes. Reports from other systems are welcome.
 ## How far can you trust the numbers?
 
 We compared the solver with experiments and with established codes. OpenFOAM ran
-on the 8-core CPU of the same computer. No result is corrected or tuned.
+on the 8-core CPU of the same computer. The wall model has one
+constant, set on a turbulent flat plate. Its equations were developed with the Re 6 million
+wing in view, so that row is not a fully independent test.
 
 | Flow | Accuracy | Time per case |
 |---|---|---|
-| Cylinder and sphere, Re 10 to 300 | drag within 4% of published values, shedding frequency within 2% | minutes |
-| NACA 0012 wing shedding vortices, Re 1000 | within 6% of OpenFOAM | 70 s, OpenFOAM 20 to 32 min |
+| Cylinder and sphere, Re 10 to 300, large tunnel | drag within 1.2% of published values, shedding frequency within 1% | 15 to 100 s |
+| NACA 0012 wing shedding vortices, Re 1000 | lift and drag within 5% of OpenFOAM | 144 s, OpenFOAM 20 to 32 min |
 | Sphere shedding vortices, Re 300, FP32 storage | drag within 0.2% of OpenFOAM | 321 s, OpenFOAM 6.6 h |
-| Steady NACA 0012 wing, Re 1000 | within 1.5% of OpenFOAM | 211 s, OpenFOAM 8 s |
-| Turbulent cylinder wake, Re 3900 | drag within 2.5% and base pressure within 7% of experiment, but the wake bubble is 27 to 40% too long | 16 min |
-| NACA 0012 wing, Re 6 million, wall model on | lift within 6% of experiment from 2 to 17 degrees; drag 3% high at 0 degrees and up to 34% high above; **stall comes out too weak** | 2 to 3 min per angle |
+| Steady NACA 0012 wing, Re 1000 | within 1% of OpenFOAM | 7 min, OpenFOAM 8 s |
+| Turbulent cylinder wake, Re 3900 | drag within 3% and base pressure within 8% of experiment, but the wake bubble is 27 to 40% too long | 16 min |
+| NACA 0012 wing, Re 6 million, wall model on | lift within 9% of experiment from 2 to 17 degrees; drag right at 0 degrees, but **19 to 55% high from 6 degrees up**; stall comes out too weak | 2 to 3 min per angle |
 | Shock waves: wedges at Mach 2 to 4 | shock angle within 0.25 degrees, pressure within 2% of theory | seconds |
 | Sphere, Mach 1.5 to 3 | drag within 4% of published values | 30 s |
 | NACA 0012 wing, Mach 1.2 | lift within 4% and drag within 3% of published inviscid results | 30 s |
@@ -101,6 +103,7 @@ WindTunnel --selftest             GPU results against a CPU reference
 WindTunnel --validate laminar     flows with exact solutions
 WindTunnel --validate bluff       cylinder and sphere against published values
 WindTunnel --validate turbulent   cylinder at Re 3900 (about 15 minutes)
+WindTunnel --validate plate       wall model on a turbulent flat plate
 WindTunnel --validate stability   default tunnel from 1 to 1700 m/s
 WindTunnel --validate refine      finer grids against an exact solution
 WindTunnel --validate gas         compressible solver against exact solutions
