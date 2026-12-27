@@ -91,9 +91,9 @@ void Solver::create(gpu::Context& ctx, const GridConfig& g) {
     flags_ = ctx.createBuffer((n + 3) & ~3ull, 0, gpu::Mem::Device);
     sdf_   = ctx.createBuffer((n * 2 + 3) & ~3ull, 0, gpu::Mem::Device);
     field_ = ctx.createBuffer(n * 8, 0, gpu::Mem::Device);
-    plane_ = ctx.createBuffer((VkDeviceSize(2) * g.ny * g.nz + 1) * 16, 0, gpu::Mem::Device);
-    forceSum_ = ctx.createBuffer(32, 0, gpu::Mem::Device);
-    forcePartials_ = ctx.createBuffer(VkDeviceSize(stepGroups()) * 32, 0, gpu::Mem::Device);
+    plane_ = ctx.createBuffer(VkDeviceSize(2) * g.ny * g.nz * 16, 0, gpu::Mem::Device);
+    forceSum_ = ctx.createBuffer(16, 0, gpu::Mem::Device);
+    forcePartials_ = ctx.createBuffer(VkDeviceSize(stepGroups()) * 16, 0, gpu::Mem::Device);
 
     // Statistics on a strided subsample of at most ~4M cells. An odd stride
     // keeps the samples from lining up in columns of the grid.
@@ -117,7 +117,6 @@ void Solver::create(gpu::Context& ctx, const GridConfig& g) {
     pinch_     = ctx.loadKernel("pinch");
     stats_     = ctx.loadKernel("stats");
     reduce_    = ctx.loadKernel("reduce");
-    leak_      = ctx.loadKernel("leak");
 
     VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
     qi.queryType  = VK_QUERY_TYPE_TIMESTAMP;
@@ -153,11 +152,11 @@ void Solver::destroy() {
     c.destroyBuffer(imposed_);
     isChild_ = false; phase_ = half_ = 0;
     for (auto& b : ddf_) c.destroyBuffer(b);
-    for (auto* b : {&flags_, &sdf_, &field_, &plane_, &forcePartials_, &forceSum_, &statPrev_, &statPartials_})
+    for (auto* b : {&flags_, &sdf_, &field_, &plane_, &planeOld_, &forcePartials_, &forceSum_, &statPrev_, &statPartials_})
         c.destroyBuffer(*b);
     for (uint32_t s = 0; s < kSlots; ++s) { c.destroyBuffer(forceOut_[s]); c.destroyBuffer(statOut_[s]); }
     for (auto* k : {&step_[0], &step_[1], &stepForce_[0], &stepForce_[1], &init_, &classify_,
-                    &wallmask_, &pinch_, &probe_, &stats_, &reduce_, &leak_})
+                    &wallmask_, &pinch_, &probe_, &stats_, &reduce_})
         c.destroyKernel(*k);
     vkDestroyQueryPool(c.device, queries_, nullptr);
     ctx_ = nullptr;
@@ -189,7 +188,7 @@ StepPush Solver::push(bool writeField) const {
     p.wallModel = flow.wallModel ? 1u : 0u;
     p.sgs = flow.wale ? 1u : 0u;
     p.mixLength = flow.mixLength;
-    p.uin[0]  = flow.uIn;
+    p.uin[0]  = flow.uIn; p.uin[1] = flow.vIn;
     p.vortex[0] = flow.vortexX; p.vortex[1] = flow.vortexY; p.vortex[2] = flow.circulation;
     p.writeField = writeField ? 1u : 0u;
     p.faces = (g_.farFieldY ? 1u : 0u) | (g_.farFieldZ && !flow.periodicZ ? 2u : 0u) | (g_.periodicX ? 4u : 0u)
@@ -408,6 +407,18 @@ void Solver::prolongChild(VkCommandBuffer cmd, uint32_t half) {
     gpu::Context::computeBarrier(cmd);
 }
 
+// Room for the wall model's mass correction, one float per cell behind the
+// outlet planes. Made when the model is first used; the old buffer may still be
+// in flight, so it lives as long as the solver.
+void Solver::growPlane(VkCommandBuffer cmd) {
+    planeOld_ = plane_;
+    plane_ = ctx_->createBuffer(planeOld_.size + (cells() + 3) / 4 * 16, 0, gpu::Mem::Device);
+    const VkBufferCopy all{0, 0, planeOld_.size};
+    vkCmdCopyBuffer(cmd, planeOld_.buf, plane_.buf, 1, &all);
+    vkCmdFillBuffer(cmd, plane_.buf, planeOld_.size, VK_WHOLE_SIZE, 0);
+    gpu::Context::computeBarrier(cmd);
+}
+
 void Solver::stepOnce(VkCommandBuffer cmd, bool field, bool sums) {
     if (g_.gas) {
         auto b = bindings();
@@ -422,6 +433,7 @@ void Solver::stepOnce(VkCommandBuffer cmd, bool field, bool sums) {
         return;
     }
     if (child_) restrictChild(cmd);
+    if (flow.wallModel && !child_ && !planeOld_.buf) growPlane(cmd);
     auto b = bindings();
     b[22] = forcePartials_.buf;
     b[23] = plane_.buf;
@@ -450,7 +462,7 @@ void Solver::reset(VkCommandBuffer cmd) {
     ctx_->bind(cmd, init_, b, &p, sizeof p);
     gpu::Context::dispatchThreads(cmd, cells());
     vkCmdFillBuffer(cmd, statPrev_.buf, 0, VK_WHOLE_SIZE, 0);
-    vkCmdFillBuffer(cmd, plane_.buf, VkDeviceSize(2) * g_.ny * g_.nz * 16, 16, 0);   // wall-model leak
+    if (planeOld_.buf) vkCmdFillBuffer(cmd, plane_.buf, planeOld_.size, VK_WHOLE_SIZE, 0);   // wall model's mass correction
     gpu::Context::computeBarrier(cmd);
     if (child_) {
         syncChild();
@@ -471,36 +483,26 @@ void Solver::primeChild(VkCommandBuffer cmd) {
 void Solver::recordSteps(VkCommandBuffer cmd, uint32_t n, bool field, bool forces,
                          uint32_t slot, bool timestamps) {
     auto& c = *ctx_;
-    const bool sums = forces || (flow.wallModel && !g_.gas);   // the wall model needs the body's net mass flux
     if (child_) syncChild();
     if (timestamps) {
         vkCmdResetQueryPool(cmd, queries_, 2 * slot, 2);
         vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_NONE, queries_, 2 * slot);
     }
-    for (uint32_t i = 0; i < n; ++i) stepOnce(cmd, field && i + 1 == n, sums && i + 1 == n);
+    for (uint32_t i = 0; i < n; ++i) stepOnce(cmd, field && i + 1 == n, forces && i + 1 == n);
     if (timestamps)
         vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, queries_, 2 * slot + 1);
 
-    if (sums && n > 0) {
+    if (forces && n > 0) {
         const Solver& body = finest();      // the body is on the finest grid
-        struct { uint32_t count, K, maxMask, pad; } rp{body.stepGroups(), 2, 0, 0};
+        struct { uint32_t count, K, maxMask, pad; } rp{body.stepGroups(), 1, 0, 0};
         auto rb = c.emptyBindings();
         rb[22] = body.forcePartials_.buf;
         rb[23] = forceSum_.buf;
         c.bind(cmd, reduce_, rb, &rp, sizeof rp);
-        vkCmdDispatch(cmd, 2, 1, 1);
+        vkCmdDispatch(cmd, 1, 1, 1);
         gpu::Context::computeBarrier(cmd);
-        if (forces) {
-            const VkBufferCopy region{0, 0, 16};
-            vkCmdCopyBuffer(cmd, forceSum_.buf, forceOut_[slot].buf, 1, &region);
-        }
-        if (flow.wallModel && !g_.gas) {
-            const uint32_t leakSlot = 2 * body.g_.ny * body.g_.nz;
-            rb[22] = forceSum_.buf;
-            rb[23] = body.plane_.buf;
-            c.bind(cmd, leak_, rb, &leakSlot, sizeof leakSlot);
-            vkCmdDispatch(cmd, 1, 1, 1);
-        }
+        const VkBufferCopy region{0, 0, 16};
+        vkCmdCopyBuffer(cmd, forceSum_.buf, forceOut_[slot].buf, 1, &region);
         gpu::Context::computeBarrier(cmd);
     }
 }

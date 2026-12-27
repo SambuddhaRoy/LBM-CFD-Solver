@@ -39,6 +39,7 @@ struct FlowParams {
     float smagorinsky = 0.12f;     // Smagorinsky constant; 0 disables LES
     float turbulence  = 0.f;       // inlet perturbation, fraction of the inlet speed
     float uIn         = 0.08f;     // inlet speed along +x, lattice units
+    float vIn         = 0.f;       // ... along +y
     bool  bouzidi     = true;      // interpolated walls (else halfway bounce-back)
     bool  ground      = false;     // moving road at y = 0, wall at y = 1/2 (apply geometry after changing)
     bool  periodicZ   = false;     // Z faces periodic whatever the grid says (apply geometry after changing)
@@ -186,6 +187,7 @@ private:
     void loadStepKernels();
     bool refineBox(std::array<int, 3> lo, std::array<int, 3> hi);
     void syncChild();                                         // flow of the child from ours
+    void growPlane(VkCommandBuffer cmd);
     void stepOnce(VkCommandBuffer cmd, bool field, bool sums);
     void restrictChild(VkCommandBuffer cmd);
     void prolongChild(VkCommandBuffer cmd, uint32_t half);    // into that half of its ghost store
@@ -195,7 +197,7 @@ private:
     gpu::Context* ctx_ = nullptr;
     GridConfig    g_;
     std::array<gpu::Buffer, 19> ddf_;
-    gpu::Buffer flags_, sdf_, field_, plane_, forcePartials_, forceSum_, statPrev_, statPartials_;
+    gpu::Buffer flags_, sdf_, field_, plane_, planeOld_, forcePartials_, forceSum_, statPrev_, statPartials_;
     std::array<gpu::Buffer, kSlots> forceOut_, statOut_;
     uint32_t statCount_ = 0, statStride_ = 1;
     // step.comp workgroup shape. A sweep on an RTX 5070 Ti (32x8, 32x4,
@@ -204,7 +206,7 @@ private:
     static constexpr uint32_t wgx_ = 32, wgy_ = 8;
 
     gpu::Kernel step_[2], stepForce_[2];      // [parity]
-    gpu::Kernel init_, classify_, wallmask_, pinch_, probe_, stats_, reduce_, leak_;
+    gpu::Kernel init_, classify_, wallmask_, pinch_, probe_, stats_, reduce_;
     gpu::Kernel restrict_, extract_, prolong_;
 
     std::unique_ptr<Solver> child_;           // the finer grid inside this one

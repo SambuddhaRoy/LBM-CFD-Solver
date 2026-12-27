@@ -44,8 +44,6 @@ layout(std430, set = 0, binding = 3) writeonly buffer Field { f16vec4 field[]; }
 #if FORCES
 layout(std430, set = 0, binding = 4) writeonly buffer Partials { vec4 partials[]; };
 shared vec3 sForce[32];
-shared vec2 sMass[32];
-vec2 leak = vec2(0.0);          // mass through the wall faces, their number
 #endif
 
 #define MU_INF pc.tau0
@@ -336,7 +334,6 @@ void cell(uvec3 p, inout vec3 force) {
                     // A face covers |n_a| of the surface on average: the squares of
                     // the three add up to the true area.
                     force += sg * (W.p - pi) * vec3(a == 0, a == 1, a == 2) + W.tauw * abs(W.n[a]);
-                    leak += vec2(sg * f.m, 1.0);
                 }
 #endif
             } else {
@@ -412,17 +409,13 @@ void main() {
     if (p.x < pc.Nx && p.y < pc.Ny && p.z < pc.Nz) cell(p, force);
 #if FORCES
     force = subgroupAdd(force);
-    const vec2 mass = subgroupAdd(leak);
-    if (subgroupElect()) { sForce[gl_SubgroupID] = force; sMass[gl_SubgroupID] = mass; }
+    if (subgroupElect()) sForce[gl_SubgroupID] = force;
     barrier();
     if (gl_LocalInvocationID.x == 0u) {
         vec3 s = vec3(0.0);
-        vec2 ms = vec2(0.0);
-        for (uint k = 0u; k < gl_NumSubgroups; ++k) { s += sForce[k]; ms += sMass[k]; }
+        for (uint k = 0u; k < gl_NumSubgroups; ++k) s += sForce[k];
         const uvec3 g = gl_WorkGroupID, ng = gl_NumWorkGroups;
-        const uint w = 2u * ((g.z * ng.y + g.y) * ng.x + g.x);
-        partials[w] = vec4(s, 0.0);
-        partials[w + 1u] = vec4(ms, 0.0, 0.0);
+        partials[(g.z * ng.y + g.y) * ng.x + g.x] = vec4(s, 0.0);
     }
 #endif
 }
