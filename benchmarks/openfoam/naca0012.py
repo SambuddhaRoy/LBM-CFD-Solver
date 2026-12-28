@@ -44,7 +44,9 @@ def naca(n):
 def geo(n, h0, wake, re_model):
     pts = naca(n)
     R, far = 50.0, 4.0                        # far-field radius and cell size, chords
-    bl = 0.12 if re_model == "laminar" else 0.04
+    # The layers grow by 12%, so a cell at height y is 0.12 y thick on every level. End them where that
+    # reaches the size of the triangles outside, or refining would leave the separated shear layer as it was.
+    bl = (wake / 4 - h0) / 0.12 if re_model == "laminar" else 0.04
     L = ['SetFactory("Built-in");', "Mesh.MshFileVersion = 2.2;"]
     k = 1
     up, lo = [], []
@@ -73,14 +75,18 @@ def geo(n, h0, wake, re_model):
           "Field[3] = Threshold;", "Field[3].InField = 2;",
           f"Field[3].SizeMin = {1.0 / n:.5f};", f"Field[3].SizeMax = {far};",
           "Field[3].DistMin = 0.02;", "Field[3].DistMax = 25;",
-          # wake box: wide enough for the wake to drop at 20 degrees
+          # wake box: the free stream turns up with the angle, so the wake rises, 2 chords at x = 6 for 20 degrees
           "Field[4] = Box;", f"Field[4].VIn = {wake};", f"Field[4].VOut = {far};",
-          "Field[4].XMin = -0.3; Field[4].XMax = 6; Field[4].YMin = -2.6; Field[4].YMax = 0.8;",
+          "Field[4].XMin = -0.3; Field[4].XMax = 6; Field[4].YMin = -0.8; Field[4].YMax = 2.6;",
           "Field[4].Thickness = 3;",
-          "Field[5] = Min;", "Field[5].FieldsList = {3, 4};", "Background Field = 5;",
+          # where the vortices form
+          "Field[6] = Box;", f"Field[6].VIn = {wake / 4};", f"Field[6].VOut = {far};",
+          "Field[6].XMin = -0.1; Field[6].XMax = 1.8; Field[6].YMin = -0.15; Field[6].YMax = 0.7;",
+          "Field[6].Thickness = 20;",
+          "Field[5] = Min;", "Field[5].FieldsList = {3, 4, 6};", "Background Field = 5;",
           "Mesh.MeshSizeExtendFromBoundary = 0;", "Mesh.MeshSizeFromPoints = 0;",
           "Mesh.MeshSizeFromCurvature = 0;",
-          "Mesh.Algorithm = 6;",
+          "Mesh.Algorithm = 6;", "Mesh.Smoothing = 10;",   # without it one cell got a skewness of 1.5 and the run diverged
           "ex[] = Extrude {0, 0, 1} { Surface{1}; Layers{1}; Recombine; };",
           'Physical Surface("back") = {1};', 'Physical Surface("front") = {ex[0]};',
           'Physical Volume("fluid") = {ex[1]};',
@@ -99,7 +105,7 @@ def w(path, cls, obj, body):
         f.write(HDR.format(cls=cls, obj=obj) + body)
 
 
-def case(d, re, model, aoa, n, tconv, steady):
+def case(d, re, model, aoa, n, tconv, steady, co=1.0):
     a = math.radians(aoa)
     U = (math.cos(a), math.sin(a))
     nu = 1.0 / re
@@ -162,14 +168,19 @@ runTimeModifiable false;
     else:
         t_end = sum(tconv)
         ctrl = f"""application pimpleFoam; startFrom startTime; startTime 0; stopAt endTime; endTime {t_end};
-deltaT 1e-4; adjustTimeStep yes; maxCo 1.0; writeControl runTime; writeInterval {t_end};
+deltaT 1e-4; adjustTimeStep yes; maxCo {co}; writeControl runTime; writeInterval {t_end};
 purgeWrite 1; writeFormat binary; runTimeModifiable false;
 """
     w(f"{d}/system/controlDict", "dictionary", "controlDict", ctrl + fc)
     div = ("bounded Gauss linearUpwind grad(U)" if steady else "Gauss linearUpwind grad(U)")
-    turb = "div(phi,k) bounded Gauss linearUpwind grad(k); div(phi,omega) bounded Gauss linearUpwind grad(omega);" if sst else ""
+    # First-order convection of k and omega, as CFL3D runs its SST results. Second order
+    # (linearUpwind) gave C_D 0.0070 at 0 deg on 449x129 against their 0.0081 (first order:
+    # 0.0080), and another solution altogether (0.026) on 897x257 (first order: 0.0081).
+    turb = "div(phi,k) bounded Gauss upwind; div(phi,omega) bounded Gauss upwind;" if sst else ""
+    # The limiter flattens the velocity peaks round a vortex, which laminar flow does not need.
+    grad = "cellLimited Gauss linear 1" if sst else "Gauss linear"
     w(f"{d}/system/fvSchemes", "dictionary", "fvSchemes", f"""ddtSchemes {{ default {'steadyState' if steady else 'backward'}; }}
-gradSchemes {{ default Gauss linear; grad(U) cellLimited Gauss linear 1; }}
+gradSchemes {{ default Gauss linear; grad(U) {grad}; }}
 divSchemes {{ default none; div(phi,U) {div}; {turb}
   div((nuEff*dev2(T(grad(U))))) Gauss linear; }}
 laplacianSchemes {{ default Gauss linear corrected; }}
@@ -205,7 +216,8 @@ def main():
     ap.add_argument("--level", choices=["coarse", "medium", "fine"], default="medium")
     ap.add_argument("--aoa", default="0,2,4,6,8,10,12,14,16,18,20")
     ap.add_argument("--steady", action="store_true", help="laminar: simpleFoam instead of pimpleFoam")
-    ap.add_argument("--tconv", default="40,30", help="laminar: settle,average in c/U")
+    ap.add_argument("--tconv", default="20,20", help="laminar: settle,average in c/U")
+    ap.add_argument("--courant", type=float, default=1.0, help="laminar, time-dependent")
     a = ap.parse_args()
     n, h0, wake = LEVELS[a.model][a.level]
     tconv = tuple(float(x) for x in a.tconv.split(","))
@@ -215,7 +227,7 @@ def main():
     with open(f"{a.out}/settings", "w", newline="\n") as f:
         f.write(f"re={a.re:g} model={a.model} level={a.level} tavg={tconv[1]:g} tend={sum(tconv):g}\n")
     for s in a.aoa.split(","):
-        case(f"{a.out}/aoa_{float(s):05.1f}", a.re, a.model, float(s), n, tconv, a.steady or a.model == "sst")
+        case(f"{a.out}/aoa_{float(s):05.1f}", a.re, a.model, float(s), n, tconv, a.steady or a.model == "sst", a.courant)
 
 
 if __name__ == "__main__":

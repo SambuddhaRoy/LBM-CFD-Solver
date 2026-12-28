@@ -87,7 +87,7 @@ watch a wake form, but too coarse for reliable forces, and the app says so.
 WindTunnel                      interactive wind tunnel
 WindTunnel --selftest           GPU solver against the CPU reference
 WindTunnel --bench [--grid X Y Z] [--steps N] [--precision fp32|fp16s|fp16c|all] [--peak GBs]
-WindTunnel --validate [standard|laminar|bluff|turbulent|stability|airfoil|car|refine|gas|gasbodies|all]
+WindTunnel --validate [standard|laminar|bluff|turbulent|plate|stability|airfoil|car|refine|gas|gasbodies|all]
                       [--precision P] [--diameter CELLS]
 WindTunnel --validate car --mesh FILE [--diameter CELLS] [--speed M]
 WindTunnel --mesh-info FILE     describe a model file

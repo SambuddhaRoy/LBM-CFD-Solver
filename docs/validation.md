@@ -43,22 +43,24 @@ takes that into account.
 
 ## Cylinder and sphere
 
-`--validate bluff` with `WT_BLUFF_BOX=2` (tunnel twice the default width), 40
-cells, FP16C. Published values are in brackets.
+`--validate bluff --precision fp32` with `WT_BLUFF_BOX=4 WT_LEVELS=2`: a tunnel four times
+the default size with two finer grids round the body, 40 cells across. Published values are in
+brackets.
 
 | Case | Re | Drag coefficient | Strouhal number | Wake length / D |
 |---|---|---|---|---|
-| Cylinder | 20 | 2.010 (2.050) | | 0.92 (0.93) |
-| | 40 | 1.540 (1.520) | | 2.31 (2.13) |
-| | 100 | 1.356 (1.330) | 0.167 (0.164) | |
-| | 150 | 1.343 (1.320) | 0.186 (0.183) | |
-| Sphere | 10 | 4.420 (4.258) | | |
-| | 100 | 1.123 (1.087) | | 0.87 (0.88) |
-| | 300 | 0.674 (0.653) | | |
+| Cylinder | 20 | 2.032 (2.050) | | 0.91 (0.93, 0.94) |
+| | 40 | 1.520 (1.520) | | 2.26 (2.13, 2.35) |
+| | 100 | 1.337 (1.330) | 0.165 (0.164) | |
+| | 150 | 1.324 (1.320) | 0.184 (0.183) | |
+| Sphere | 10 | 4.310 (4.258) | | |
+| | 100 | 1.093 (1.087) | | 0.85 (0.88) |
+| | 300 | 0.659 (0.653) | | |
 
-In the default, narrower tunnel, drag is 4 to 7% high. Sources: Coutanceau and
-Bouard 1977, Williamson 1996, Clift et al. 1978, Johnson and Patel 1999, Dennis and
-Chang 1970, Park et al. 1998.
+Each run takes 15 to 100 s. In the default, narrow tunnel drag is 3 to 7% high: the tunnel
+walls squeeze the flow. Where two wake lengths are given, the first was measured and the second
+computed. Sources: Coutanceau and Bouard 1977, Williamson 1996, Clift et al. 1978, Johnson and
+Patel 1999, Dennis and Chang 1970, Park et al. 1998.
 
 ## Turbulent wake
 
@@ -78,8 +80,9 @@ up to the wall diverges. The width of the slice matters most: at 32 cells in a s
 tunnel, half the width gives 1.66 against 2.01. But that narrow slice forces the wake to move
 in step and drag comes out 13% too high, so it is not a fix. The test prints the wake length
 but does not fail on it.
-These averages also vary between runs: a repeat at 32 cells gave drag 1.014, Strouhal
-number 0.208, base pressure -0.835 and wake length 1.95.
+Averaging five times longer (300 D/U, one finer grid) does not change it either: 2.12 in FP16C
+and 2.05 in FP32. At 80 cells with one finer grid the wake
+length is 2.02, and 1.94 with half the Smagorinsky constant (`WT_CS=0.06`).
 
 ## Finer grids
 
@@ -93,7 +96,8 @@ size, with or without them:
 | 112 x 112 | 3.44e-4 | 3.57e-4 | 3.68e-4 |
 | 224 x 224 | 1.00e-4 | 1.02e-4 | 1.05e-4 |
 
-Real flows, with the same cells at the body. `WT_LEVELS=N` adds N finer grids to a suite:
+Real flows, with the same cells at the body. `WT_LEVELS=N` adds N finer grids to a suite. The wing was run
+without the far-field vortex correction (`WT_VORTEX=0`):
 
 | Case | One grid | 1 finer grid | 2 finer grids |
 |---|---|---|---|
@@ -109,11 +113,6 @@ Real flows, with the same cells at the body. `WT_LEVELS=N` adds N finer grids to
 At 80 cells across, only possible with a finer grid on this card, the turbulent cylinder
 has drag 0.954, Strouhal number 0.207, base pressure -0.824 and wake length 2.02. The
 wake stays too long.
-
-The wing at Re 6 million with the wall model gets no better past 256 cells along the
-chord: at 1024, drag at 10 degrees is 0.043 against 0.014. The model's mixing layer
-reaches 4.5 cells from the surface, and with cells that small this no longer covers the
-boundary layer.
 
 ## Compressible flow
 
@@ -162,6 +161,11 @@ hangs on where the shock sits, and that still depends on the position. Friction 
 
 ## OpenFOAM and other codes
 
+![Wall time of this solver and OpenFOAM for six cases](figures/cost.png)
+
+Both ran on the same computer, this solver on the RTX 5070 Ti and OpenFOAM on the 8 cores of a Ryzen
+7 9700X. The times are in [`wall_times.csv`](../benchmarks/results/wall_times.csv).
+
 ### NACA 0012 at Re 1000
 
 ![Lift and drag at Re 1000](figures/polar_re1000.png)
@@ -172,19 +176,34 @@ Vorticity at 16 degrees, same phase of the shedding cycle:
 
 | Flow | This solver | OpenFOAM v2506 | Agreement |
 |---|---|---|---|
-| Steady, 4 degrees | 211 s (256 cells) | 8 s with meshing | both within 1.5% of a fine OpenFOAM mesh |
-| Shedding, 10 to 20 degrees | 70 s per angle (128 cells) | 1230 to 1890 s | within 6% |
-| Same, finer | 558 s per angle (256 cells) | as above | within 6% |
-| All 11 angles | 13 min (128 cells) | 3.7 h | |
+| Steady, 0 to 6 degrees | 512 cells | 268k cells | drag within 0.5%, lift within 1.0% |
+| Shedding, 8 to 20 degrees | 512 cells | 268k cells | lift within 2.0%, drag within 2.3%, frequency within 1.1% |
 
-At 10 degrees, published ANSYS Fluent results (Kurtulus 2022) are within 2.2% of
-both codes.
+This solver is the higher of the two at every shedding angle. At 10 degrees ANSYS Fluent gives lift 0.419 and drag
+0.165 (Kurtulus 2022), against 0.418 and 0.166 here and 0.413 and 0.164 in OpenFOAM.
+
+| Time per angle | This solver | OpenFOAM, alone on 8 cores | |
+|---|---|---|---|
+| Steady, 4 degrees, both within 0.7% of a 1.04M cell mesh | 11 s (256 cells) | 10 s with meshing (72k cells) | equal |
+| Shedding, coarser grids | 26 to 27 s (256 cells) | 247 to 295 s (72k cells) | 9 to 11 times faster |
+| Shedding, 14 degrees, the grids of the plot | 164 s (512 cells) | 3090 s (268k cells) | 19 times faster |
+
+Cells are per chord at the wing, with two finer grids (`WT_LEVELS=2`), so the outer grid has a quarter
+of them. These grids make the difference: with 256 cells per chord everywhere, one angle takes 1100 s. All runs
+use 32-bit storage and the far-field vortex correction (`WT_VORTEX=0` turns it off).
+
+**An OpenFOAM mesh to avoid.** Up to December 2026 this page showed gaps of up to 5%. Most of that was our
+OpenFOAM mesh. Its wall layers reached 0.12 chords out and grew by 12% per layer, which fixes the cell
+size at a given distance from the wall whatever the first cell is. Refining the mesh left the cells in the separated
+flow as they were, so two meshes of 70k and 512k cells agreed on a lift of 0.744 at 16 degrees and looked converged.
+With layers that stop where they reach the size of the cells outside, it is 0.762.
 
 ### Sphere
 
 | Re | This solver | OpenFOAM | Time, this solver | Time, OpenFOAM |
 |---|---|---|---|---|
-| 100 | 1.141 | 1.130 | 119 s | 587 s with meshing |
+| 100, FP32 | 1.130 | 1.130 | 231 s | 587 s with meshing |
+| 100, FP16C | 1.141 | 1.130 | 119 s | 587 s with meshing |
 | 300, FP32 | 0.681 | 0.680 | 321 s | 6.6 h |
 | 300, FP16C | 0.683 | 0.680 | 166 s | 6.6 h |
 
@@ -209,80 +228,98 @@ The faint grain in our pressure field is 16-bit rounding: at 128 cells it is 30 
 weaker in FP32, with the same lift and drag.
 
 This is the regime of real wings. The first cell is hundreds of times thicker than the
-layer that sets the friction, so **this solver needs its wall model here.** With it, and
-256 cells along the chord, lift is within 6% of the experiment from 2 to 17 degrees, and
-drag is right at 0 degrees and 8 to 34% high at most other angles.
+layer that sets the friction, so **this solver needs its wall model here.** With it, lift and drag stay
+close to OpenFOAM up to 14 degrees, in about the same time per angle.
 
-| Method | Lift | Drag |
-|---|---|---|
-| XFOIL | 4 to 7% high | within 3.5% up to 12 degrees |
-| OpenFOAM, k-omega SST | within 4% from 2 to 16 degrees | 14% below CFL3D at 0 degrees, 21% above experiment at 10 |
-| This solver, no wall model | 10 to 19% low from 4 to 16 degrees | 3 to 21 times too high |
-| This solver, wall model, 256 cells | within 6% from 2 to 17 degrees | 3% high at 0 degrees, 1% low to 34% high from 2 to 17 |
-| Same, wing moved by less than a cell | 1 to 8% high at 4 degrees, 2 to 4% at 10, 2 to 5% at 14 | 8 to 18% high at 4 degrees, 17 to 25% at 10, 16 to 34% at 14 |
-| This solver, wall model, 128 cells | 1 to 10% high at 4 degrees, 4 to 7% at 10, 10 to 12% at 14 | 12 to 23% high at 4 and 10 degrees, 27% low to right at 14 |
+| Method | Lift against OpenFOAM | Drag against OpenFOAM | Time per angle |
+|---|---|---|---|
+| Wall model, 512 cells at the wing, two finer grids | within 8% up to 14 degrees | within 6% up to 6 degrees, 10% up to 12, 14% at 14 | 39 s |
+| Wall model, 256 cells, one finer grid | within 7% from 4 to 16 degrees, 13% low at 2 | within 17% up to 16 degrees, mostly low | 22 s |
+| Wall model, 128 cells, one grid | within 15% up to 17 degrees | 63% low to 22% high: do not use | 21 s |
+| No wall model | 11 to 21% low from 4 to 17 degrees | 3 to 19 times too high | 552 s |
 
-**Stall comes out too weak.** The real wing stalls between 17 and 18 degrees and loses more
-than a third of its lift. At 256 cells ours starts to stall at 18, with lift down 9% from its
-peak and drag up 3.4 times. At 128 cells and below it does not stall by 18 degrees, and lift
-is 13 to 19% too high at 16.
+Against the experiment, OpenFOAM is within 3% in lift from 2 to 17 degrees. Its drag is within 1% up to 4 degrees,
+5% up to 10, and 9 to 17% high from 12 to 17. XFOIL's lift is 4 to 7% high and its drag within 3.5% up to 12 degrees.
+At 256 cells this solver is within 8% of the measured drag from 4 to 16 degrees.
 
-**At 48 cells, the app's default, take drag as a rough guide only.** Lift is within 14% up to
-12 degrees. Drag is 1.5 to 1.7 times too high up to 8 degrees, and at 10 degrees it runs from
-0.002 to 0.013, against 0.012, depending on where the wing sits on the grid.
+**The two grids do not agree with each other.** Drag differs by up to 35% between 256 and 512 cells, and
+lies on either side of OpenFOAM from 10 to 14 degrees. Moving the wing by less than a cell changes drag by 6 to 10%, and lift by 11% at 4
+degrees and 2 to 5% above. A tunnel twice the size takes off another 4 to 5% of drag.
+
+**Do not trust the stall.** The real wing stalls between 17 and 18 degrees and loses almost a third of
+its lift. From 15 degrees up, this solver may keep the flow attached or shed large vortices, depending on where the wing
+sits on the grid. When it does shed, lift comes out far too high, because
+vortices in two dimensions do not break up. OpenFOAM's model does not stall at all.
+
+![Lift and drag without the wall model](figures/polar_re6e6_nowall.png)
+
+At 48 cells along the chord, about what a wing gets in the app's default tunnel, the drag is noise: from -0.014 to +0.014 where 0.008 to
+0.015 is expected. Lift at 4 degrees is 0.38 to 0.53 depending on position, against 0.43 measured.
 
 These runs use a tunnel 12 chords long and 10 high, with the wing 5 chords behind the inlet.
-A tunnel twice the size changes the result at 10 degrees by 0.2% in lift and 5% in drag.
 
-**Drag depends on one setting.** The model works out the slip at a fixed distance from the
-wall, one cell (`WM_REF` in `shaders/stream.glsl`). With half a cell, drag at 0 degrees is
-0.0148, with one and a half it is 0.0050, and finer cells do not reduce the difference. We kept
-one cell, the grid spacing, everywhere, but have no independent argument for it. We also found
-the faults listed below on this same wing, so the table above is not an independent test.
+### The wall model on a flat plate
+
+`--validate plate [--diameter LENGTH]` measures the skin friction of a turbulent flat plate and
+divides it by the Karman-Schoenherr formula. It runs the plate at five slopes to the grid and
+four positions between grid rows, on both sides. Mean, with the range in brackets:
+
+| Slope to the grid | 300 cells long | 600 | 1000 |
+|---|---|---|---|
+| 0 | 0.52 [0.21 to 0.88] | 0.61 [0.21 to 1.03] | 0.70 [0.24 to 1.20] |
+| 0.05 | 0.83 [0.74 to 0.90] | 0.84 [0.79 to 0.89] | 1.05 [1.02 to 1.09] |
+| 0.1 | 0.94 [0.85 to 1.05] | 0.89 [0.82 to 0.96] | 1.11 [1.02 to 1.20] |
+| 0.25 | 1.26 [1.11 to 1.42] | 1.04 [0.93 to 1.18] | 1.33 [1.22 to 1.44] |
+| 0.5 | 1.61 [1.12 to 1.96] | 1.14 [0.78 to 1.46] | 1.37 [1.02 to 1.69] |
+| mean of slopes above 0 | 1.16 | 0.98 | 1.21 |
+
+The model has one free setting, the distance from the wall at which it works out the slip
+(`WM_REF` in `shaders/stream.glsl`). We use 1.2 cells everywhere. Friction on the plate is then 12% high on
+average. A larger value would suit the plate better, but it lowers the wing's drag at 0 degrees, which is already low. Friction depends on it strongly: 0.6 cells
+doubles it and 1.8 cells halve it, and no theory says it must be 1.2. **A wall exactly in line with the grid gets 30 to 50% too little friction**,
+and the result depends on where the wall sits between two rows.
+
 [`wall_model_ablation.csv`](../benchmarks/results/wall_model_ablation.csv) has the results with
-each part of the model switched off in turn.
-
-As a check, we ran two Reynolds numbers not used in that work, at 256 cells, against XFOIL
-(brackets; transition at 5% chord). Drag there is within 28%, and lift within 7%:
+each part of the model switched off in turn. Two more Reynolds numbers at 256 cells, against
+XFOIL (brackets; transition at 5% chord):
 
 | Reynolds number | Angle | Lift | Drag |
 |---|---|---|---|
-| 1 million | 4 | 0.434 (0.447) | 0.0146 (0.0115) |
-| 1 million | 10 | 0.999 (1.074) | 0.0214 (0.0168) |
-| 20 million | 4 | 0.463 (0.463) | 0.0066 (0.0068) |
-| 20 million | 10 | 1.112 (1.133) | 0.0105 (0.0093) |
+| 1 million | 4 | 0.426 (0.447) | 0.0110 (0.0115) |
+| 1 million | 10 | 1.026 (1.074) | 0.0158 (0.0168) |
+| 20 million | 4 | 0.443 (0.463) | 0.0060 (0.0068) |
+| 20 million | 10 | 1.088 (1.133) | 0.0089 (0.0093) |
 
-The faults were:
+What the model needs beyond the law of the wall:
 
-- **Speed at the nose.** The model reads the air speed two cells off the wall. Round the
-  nose, whose radius is 2 to 4 cells, air is fastest at the surface, so that reading was too
-  low and held the flow back. It is now corrected for the curvature of the wall. On a
-  frictionless wing, whose drag should be zero, this cut the false drag at 10 degrees from
-  0.0038 to 0.0010.
+- **A profile that matches the flow above.** Near the wall it follows the law of the wall.
+  Further out the mixing length stops growing, at 0.09 of the boundary-layer thickness, and the
+  profile is worked out from that.
+- **The local thickness of the boundary layer.** At the nose the layer is tens of times thinner than
+  at the tail. Each wall cell adds up how far the air has run along the wall from its upstream neighbours, more
+  where it is fast (Truckenbrodt 1952). With one thickness everywhere drag is 19 to 27% high.
+- **Rising pressure.** Where air slows down along the wall, the stress grows away from it and the
+  layer thickens. Without this the wing holds on too well: drag at 14 degrees is 27% low.
+- **Speed at the nose.** The model reads the air speed two cells off the wall. Round the nose
+  air is fastest at the surface, so the reading is corrected for the curvature of the wall.
+- **No mass through the wall.** A body that absorbs fluid feels a false drag, and one that
+  emits it a false thrust. Every wall cell sums its own flux and cancels it, smoothed over its
+  neighbours (`leakSmooth` in `shaders/step.comp`).
 - **The thin tail.** Where the body is about a cell thick, a solid cell's distance is to the
-  nearer surface, which may be the far one. That put walls up to 0.3 cells off and bent the
-  tail like a flap (`linkQ` in `shaders/stream.glsl`).
-- **Edges of the tunnel.** A lifting wing bends the wind far beyond the tunnel. Holding the
-  edges at the undisturbed wind tilts the lift back into drag, so they now carry the field
-  of a vortex as strong as the wing's lift (Thomas and Salas 1986).
-- **Mixing near the wall.** The turbulence model mixed too little there, and the air gave up
-  too little momentum: drag was 0.0059 at 0 degrees. Near the wall it is now Prandtl's
-  mixing length, capped at 0.09 of a flat plate's boundary-layer thickness.
-- **False separation at 10 degrees.** Cells barely inside the surface counted as solid, and
-  the flow over the nose rang. A cell is now solid only when its centre is 0.2 cells deep
+  nearer surface, which may be the far one (`linkQ` in `shaders/stream.glsl`).
+- **Edges of the tunnel.** A lifting wing bends the wind far beyond the tunnel. The edges
+  carry the field of a vortex as strong as the wing's lift (Thomas and Salas 1986).
+- **No wall exactly halfway between two rows.** There nothing damps a wiggle that alternates from cell
+  to cell, and a plate 600 cells long blew up. The wall is taken 0.02 cells off (`linkQ`).
+- **No spikes.** A cell is solid only when its centre is 0.2 cells deep
   (`shaders/classify.comp`).
-- **Drag misread at 0 degrees.** The model switched off abruptly near the stagnation point,
-  and one cell flipped on every other step. The slip now fades out.
-- **Mass leak.** A body that absorbs fluid feels a false drag, and one that emits it a false
-  thrust: uncorrected, drag at 0 degrees and 128 cells is 0.0026. The solver measures the net
-  flux through the wall and cancels it (`shaders/leak.comp`).
 
-`WT_DY` sets the wing's position on the grid. The Re 1000 results above predate the thin-tail
-fix, which changes them by at most 1.6% at 128 cells and 0.1% at 256 (checked at 4 degrees).
+`WT_DY` sets the wing's position on the grid.
 
-The experiment is Ladson 1988. The OpenFOAM results come from the 449 x 129 NASA
-grid. The finer 897 x 257 grid converged to a different solution, so they are not
-confirmed by a grid study.
+The experiment is Ladson 1988. The OpenFOAM results come from the 449 x 129 NASA grid. On the
+897 x 257 grid drag changes by less than 1% and lift by 0.4%. The turbulence quantities use
+first-order convection, as CFL3D does. With second-order convection the finer grid
+converged to a wrong solution.
 
 ## 16-bit storage
 
@@ -313,22 +350,22 @@ and says so.
 | 280 (20 mm) | 252 km/h | off | 0.28 | 1.91 |
 | 280 (20 mm) | 324 km/h | off | 0.26 | 1.91 |
 | 374 (15 mm) | 252 km/h | off | 0.37 | 1.74 |
-| 140 (40 mm) | 252 km/h | on | 1.21 | 2.77 |
-| 280 (20 mm) | 252 km/h | on | 1.06 | 2.02 |
-| 374 (15 mm) | 252 km/h | on | 1.40 | 1.76 |
+| 140 (40 mm) | 252 km/h | on | 1.03 | 2.73 |
+| 280 (20 mm) | 252 km/h | on | 1.21 | 2.01 |
+| 374 (15 mm) | 252 km/h | on | 1.66 | 1.81 |
 
 With finer grids (`WT_LEVELS`), wall model on, 252 km/h:
 
 | Cells at the car | Finer grids | Gap under the floor | Downforce area (m²) | Drag area (m²) | Time |
 |---|---|---|---|---|---|
-| 20 mm | 1 | closed | 0.95 | 1.97 | |
-| 10 mm | 2 | 75 to 85 mm, open | 2.18 | 1.72 | 9 min |
+| 20 mm | 1 | closed | 1.25 | 1.98 | 52 s |
+| 10 mm | 2 | 75 to 85 mm, open | 2.80 | 1.80 | 8 min |
 
-Opening the floor doubles the downforce. A published simulation of a 2021 car has 5.6 and
-1.83, so drag is close and downforce is still under half.
+With the floor open and half the cell size, downforce is 2.2 times higher. A published simulation of a 2021 car has 5.6 and
+1.83, so drag is close and downforce is half.
 
 `WT_WALL=1` turns the wall model on. It used to make this case diverge. The rows at 140
-cells are not settled: downforce differs by 25 to 44% between the two halves of the
+cells are not settled: downforce differs by 25 to 50% between the two halves of the
 averaging time, and it changes sign between nearby grid sizes.
 
 **This does not validate downforce.** A real car is estimated to reach 5 to 8 m². Gaps under
@@ -367,9 +404,9 @@ The interactive app, with rendering and force measurement:
 ## Known limits
 
 - **Drag at high Reynolds number** is unreliable without the wall model. With it, drag of the
-  one wing tested is up to 34% high at 256 cells along the chord, and a rough guide only at 48.
-  It also depends on the distance at which the model works out the slip.
-- **Stall** comes out too weak at 256 cells and is missed on coarser grids.
+  one wing tested is within 17% of OpenFOAM from 256 cells along the chord, but it still changes with the grid, and it is unusable at 128 cells and below.
+- **Walls in line with the grid** get 30 to 50% too little friction from the wall model.
+- **Stall** is not reliable: it can start anywhere from 15 degrees up or not at all.
 - **The turbulent wake length** is 27 to 40% too long at Re 3900.
 - **Finer grids** form boxes round the body only, not along the wake, and only in the
   low-speed solver. Below 32 cells across the body the app warns.

@@ -74,12 +74,13 @@ const bool ODD = PARITY != 0u;
 #if FORCES
 layout(std430, set = 0, binding = 4) writeonly buffer Partials { vec4 partials[]; };
 shared vec3 sForce[32];
-shared vec2 sMass[32];
 #endif
 // Velocity of the plane just upstream of the outlet, double-buffered by step
 // parity: cells at x = Nx-2 write half (t&1), the outlet reads the other half,
 // i.e. the previous step. Reading the live field instead would race with the
 // writers in this same dispatch and make runs non-reproducible.
+// With the wall model on, one float per cell follows the two halves: the wall's
+// mass correction (leakAt; only wall cells use it).
 layout(std430, set = 0, binding = 5) buffer OutletPlane { vec4 plane[]; };
 
 uvec3 pcg3(uvec3 v) {
@@ -175,6 +176,25 @@ float postPop(uint q, const Collision k) {
                    + 4.5*k.keep*h2 + 13.5*dot(hp, k.tp) + 4.5*dot(hm, k.tm));
 }
 
+float wmAt(uint k, uint n) { const uint i = wmIndex(k, n); return plane[i / 4u][i % 4u]; }
+void wmPut(uint k, uint n, float v) { const uint i = wmIndex(k, n); plane[i / 4u][i % 4u] = v; }
+float leakAt(uint n) { return wmAt(0u, n); }
+
+// The correction averaged with that of the wall cells around. What one cell
+// gives another takes, so smoothing neither makes nor loses mass.
+float leakSmooth(ivec3 p, float own) {
+    const ivec3 hi = ivec3(pc.Nx, pc.Ny, pc.Nz) - 1;
+    float s = 0.0;
+    for (int k = 0; k < 27; ++k) {
+        const ivec3 o = ivec3(k % 3, (k / 3) % 3, k / 9) - 1;
+        const ivec3 q = clamp(p + o, ivec3(0), hi);
+        const uint i = (uint(q.z) * pc.Ny + uint(q.y)) * pc.Nx + uint(q.x);
+        if ((uint(flags[i]) & (FLAG_SOLID | FLAG_WALL)) != FLAG_WALL) continue;
+        s += float((2 - abs(o.x)) * (2 - abs(o.y)) * (2 - abs(o.z))) * (leakAt(i) - own);
+    }
+    return own + s / 48.0;
+}
+
 // Equilibrium, collision, wall blending and store, fused per direction pair.
 void storePairs(const Nbr b, const Collision k, uint solid, bool road, inout vec3 force) {
     const uint n = b.n;
@@ -185,12 +205,10 @@ void storePairs(const Nbr b, const Collision k, uint solid, bool road, inout vec
         const bool sp = (solid & (1u << (i + 1u))) != 0u;
         const bool rA = sm && road && C[i].y > 0;      // links into the road (see streamIn)
         const bool rC = sp && road && C[i].y < 0;
-#if FORCES
         // Outgoing half: c_out f_out for every population sent at a wall
         // (shifted, i.e. gauge: see streamIn).
         if (sp && !rC) { force += vec3(C[i])      * fa; exNet -= fa; }
         if (sm && !rA) { force += vec3(C[i + 1u]) * fb; exNet -= fb; }
-#endif
         // Bouzidi with the wall at or beyond halfway (q >= 1/2): store the
         // blend of this cell's own two post-collision populations into the
         // wall slot, where the next step's bounce-back read will find it.
@@ -230,7 +248,7 @@ void cell(uvec3 p, inout vec3 force) {
     // in flight of FP32 to saturate memory).
     const uint solid = (fl & FLAG_WALL) != 0u ? wallLinks(b) : 0u;
     const bool road = (pc.faces & 8u) != 0u && p.y == 1u;
-    if (solid != 0u && pc.wallModel != 0u) wallLeak = plane[2u * pc.Ny * pc.Nz].x;
+    if (solid != 0u && pc.wallModel != 0u) wallLeak = leakAt(b.n);
     vec3 fin = vec3(0.0);
     const Moments m = solid == 0u ? streamIn(b, odd, 0u, false, fin) : streamIn(b, odd, solid, road, fin);
 #if FORCES
@@ -309,7 +327,15 @@ void cell(uvec3 p, inout vec3 force) {
     if (pc.wallModel != 0u && !face && !road && solid == 0u && (fl & FLAG_NEAR) != 0u) {
         const mat3 g = velocityGradient(b);
         const vec3 w = vec3(g[1][2] - g[2][1], g[2][0] - g[0][2], g[0][1] - g[1][0]);
-        const float l = min(0.41 * float(sdf[b.n]), pc.mixLength);
+        // Outer length of the wall cell below, handed up cell by cell.
+        uint low = b.n; float sl = float(sdf[b.n]);
+        [[unroll]] for (uint q = 1u; q < 19u; ++q) {
+            const uint i = nb(b, q);
+            if ((uint(flags[i]) & (FLAG_SOLID | FLAG_NEAR)) == FLAG_NEAR && float(sdf[i]) < sl) { sl = float(sdf[i]); low = i; }
+        }
+        const float lo = wmAt(2u, low);
+        wmPut(2u, b.n, lo);
+        const float l = min(0.41 * float(sdf[b.n]), lo);
         tau = max(tau, pc.tau0 + 3.0 * l * l * length(w));
     }
     // Wall-modelled cell: its log-layer viscosity is what the slip assumes.
@@ -346,6 +372,11 @@ void cell(uvec3 p, inout vec3 force) {
     // ── Store, fused per direction pair (bulk and wall copies, as above) ─
     if (solid == 0u) storePairs(b, k, 0u, false, force);
     else             storePairs(b, k, solid, road, force);
+    if (slides) {
+        // A small gain: the instantaneous flux also carries sound waves.
+        wmPut(0u, b.n, leakSmooth(ivec3(p), wallLeak) - 0.02 * exNet);
+        wmPut(1u, b.n, runNew); wmPut(2u, b.n, lmaxNew); wmPut(3u, b.n, rhoNew);
+    }
     writeField(b.n, p, fl, k.rhom1, u);
 }
 
@@ -355,17 +386,13 @@ void main() {
     if (p.x < pc.Nx && p.y < pc.Ny && p.z < pc.Nz) cell(p, force);
 #if FORCES
     force = subgroupAdd(force);
-    const vec2 mass = subgroupAdd(vec2(exNet, exWeight));
-    if (subgroupElect()) { sForce[gl_SubgroupID] = force; sMass[gl_SubgroupID] = mass; }
+    if (subgroupElect()) sForce[gl_SubgroupID] = force;
     barrier();
     if (gl_LocalInvocationID.x == 0u) {
         vec3 s = vec3(0.0);
-        vec2 ms = vec2(0.0);
-        for (uint k = 0u; k < gl_NumSubgroups; ++k) { s += sForce[k]; ms += sMass[k]; }
+        for (uint k = 0u; k < gl_NumSubgroups; ++k) s += sForce[k];
         const uvec3 g = gl_WorkGroupID, ng = gl_NumWorkGroups;
-        const uint w = 2u * ((g.z * ng.y + g.y) * ng.x + g.x);
-        partials[w] = vec4(s, 0.0);
-        partials[w + 1u] = vec4(ms, 0.0, 0.0);
+        partials[(g.z * ng.y + g.y) * ng.x + g.x] = vec4(s, 0.0);
     }
 #endif
 }

@@ -7,6 +7,7 @@
 //              length and Strouhal number against published values
 //   standard   laminar + bluff + the Re 100 cylinder in all storage formats
 //   turbulent  cylinder at Re 3900, 3D LES
+//   plate      turbulent flat plate with the wall model: skin friction
 //   stability  the app's default tunnel over its range of speeds
 //   airfoil    NACA 0012 polar (reported, not asserted)
 //   car        a model on a moving road (forces reported, not asserted)
@@ -39,8 +40,7 @@ namespace {
 
 constexpr float kU = 0.06f;                  // inlet speed, lattice units (Mach 0.10)
 
-// WT_BLUFF_BOX: factor on the bluff-body tunnels' cross-section (the 2D
-// cylinder's length too), to measure how much of the drag is the box.
+// WT_BLUFF_BOX: factor on the size of the bluff-body tunnels, to measure how much of the drag is the box.
 uint32_t boxScale() {
     const char* v = std::getenv("WT_BLUFF_BOX");
     return v ? uint32_t(std::max(1, std::atoi(v))) : 1u;
@@ -235,7 +235,7 @@ Measured sphere(gpu::Context& ctx, Precision prec, double Re) {
     const float fine = fineness(), D = 40.f / fine;
     GridConfig g;
     const uint32_t k = boxScale(), mid = uint32_t(3 * k * D);
-    g.nx = uint32_t(12 * D); g.ny = 2 * mid; g.nz = 2 * mid;   // blockage 2.2% / k^2
+    g.nx = uint32_t(12 * k * D); g.ny = 2 * mid; g.nz = 2 * mid;   // blockage 2.2% / k^2
     g.precision = prec;
     Solver s;
     s.create(ctx, g);
@@ -249,7 +249,7 @@ Measured sphere(gpu::Context& ctx, Precision prec, double Re) {
     // WT_DUMP=PREFIX writes the final mid-plane to PREFIX_reRE.bin. The sphere is
     // then centred in z, so that it sheds in the plane written.
     const char* dump = std::getenv("WT_DUMP");
-    b.center = {3.5f * D, mid + 0.3f, dump ? mid - 0.5f : mid + 0.3f};
+    b.center = {3.5f * k * D, mid + 0.3f, dump ? mid - 0.5f : mid + 0.3f};
     b.length = D;
     refine(geo, s, b);
     geo.apply(s, b);
@@ -413,10 +413,11 @@ Turbulent cylinder3900(gpu::Context& ctx, Precision prec, float D) {
 //   WT_FLOW  auto (default), laminar or les
 //   WT_BOX   tunnel length,height in chords (default 24,20)
 //   WT_UP    inlet to quarter chord in chords (default 8)
-//   WT_VORTEX 1: far-field vortex correction (default: on with the wall model)
+//   WT_VORTEX 0: no far-field vortex correction
 //   WT_U     inlet speed in lattice units (default 0.06, Mach 0.10)
 //   WT_DY    height of the chord line above ny/2 in cells (default 0.3; -0.5 is symmetric)
 //   WT_DUMP  PREFIX: write the final flow field near the airfoil to PREFIX_AOA.bin
+//   WT_HIST  PREFIX: write time in c/U, C_L and C_D over the averaging window to PREFIX_AOA.txt
 //   WT_WALL  1: law-of-the-wall model at the airfoil (FlowParams::wallModel)
 //   WT_SGS   wale: WALE instead of Smagorinsky (also for --validate turbulent)
 //   WT_MACH  compressible solver at this Mach number
@@ -485,8 +486,7 @@ void airfoilSuite(gpu::Context& ctx, Precision prec, float chord, bool& ok) {
         b.center = {(env("WT_UP").empty() ? 8.f : float(std::atof(env("WT_UP").c_str()))) * chord, 0.5f * float(g.ny) + dy, 0.f};
         b.length = chord;
         b.pitch = float(a);
-        // Off without the wall model: the Re 1000 runs are compared with OpenFOAM in the same box.
-        const bool vortex = env("WT_VORTEX").empty() ? s.flow.wallModel : env("WT_VORTEX") == "1";
+        const bool vortex = env("WT_VORTEX") != "0" && !g.gas;
         s.flow.vortexX = b.center.x; s.flow.vortexY = b.center.y; s.flow.circulation = 0.f;
         refine(geo, s, b);
         geo.apply(s, b);
@@ -502,6 +502,14 @@ void airfoilSuite(gpu::Context& ctx, Precision prec, float chord, bool& ok) {
         std::printf("  POLAR %5.1f  %7.4f  %7.4f  %7.4f  %5.3f  %8.1f  %7.0f\n", a, cl / q, h.meanDrag() / q,
                     rms / q, h.frequency() * chord / U, sec, double(s.updatesPerStep()) * double(s.t) / sec / 1e6);
         std::fflush(stdout);
+        if (!env("WT_HIST").empty()) {
+            char name[32]; std::snprintf(name, sizeof name, "_%04.1f.txt", a);
+            if (FILE* f = std::fopen((env("WT_HIST") + name).c_str(), "w")) {
+                for (size_t i = 0; i < h.t.size(); ++i)
+                    std::fprintf(f, "%.4f %.5f %.5f\n", h.t[i] * U / chord, h.lift[i] / q, h.drag[i] / q);
+                std::fclose(f);
+            }
+        }
         if (!env("WT_DUMP").empty()) {
             char name[32]; std::snprintf(name, sizeof name, "_%04.1f.bin", a);
             dumpPlane(ctx, s, env("WT_DUMP") + name, b, U, 1.0, 2.5, 1.0, 0);
@@ -549,7 +557,7 @@ void advance(gpu::Context& ctx, Solver& s, uint32_t steps) {
         ctx.submitNow([&](VkCommandBuffer cmd) { s.recordSteps(cmd, std::min(chunk, steps - done), false, false); });
 }
 
-double slope(const std::vector<double>& x, const std::vector<double>& v) {
+double fitSlope(const std::vector<double>& x, const std::vector<double>& v) {
     double mx = 0, mv = 0;
     for (size_t i = 0; i < x.size(); ++i) { mx += x[i]; mv += v[i]; }
     mx /= double(x.size()); mv /= double(x.size());
@@ -607,7 +615,7 @@ Laminar poiseuille(gpu::Context& ctx, Precision prec, double tau, bool les) {
         xv.push_back(x); pv.push_back(at(x, yc, 0) / 3.0); rho += at(x, yc, 0);
     }
     rho /= double(xv.size());
-    r.ratio = -slope(xv, pv) / (2.0 * rho * A) / nu;
+    r.ratio = -fitSlope(xv, pv) / (2.0 * rho * A) / nu;
     s.destroy();
     r.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     return r;
@@ -912,6 +920,97 @@ BoundaryLayer blasius(gpu::Context& ctx, Precision prec) {
     return r;
 }
 
+// Turbulent boundary layer on a flat plate with the wall model: a check that does
+// not involve the airfoil it was developed on. The stream may run at an angle to
+// the lattice, which turns the plate into a staircase. Skin friction comes from
+// the growth of the momentum thickness, 2 dtheta/ds, i.e. from the momentum the
+// air actually lost, and is compared with the Karman-Schoenherr fit to
+// measurements at the same Re_theta.
+struct PlateResult { double cf[2] = {}, cfRef[2] = {}, reTheta[2] = {}; };
+
+PlateResult turbulentPlate(gpu::Context& ctx, Precision prec, float length, double slope, double offset, double rePerCell) {
+    GridConfig g;
+    const double angle = std::atan(slope), ca = std::cos(angle), sa = std::sin(angle);
+    const double xle = 60, half = 3.0;
+    g.nx = uint32_t(xle + length * ca + 40); g.ny = uint32_t(400 + length * sa); g.nz = 1;
+    g.precision = prec; g.farFieldY = true; g.farFieldZ = false;
+    Solver s;
+    s.create(ctx, g);
+    const double U = kU, y0 = std::floor(200.0) + offset;
+    const FlowScaling fs = scaleFlow(rePerCell * length, length, float(U), 2, 0);
+    s.flow.tau = fs.tau; s.flow.smagorinsky = fs.smagorinsky; s.flow.mixLength = fs.mixLength;
+    s.flow.uIn = float(U * ca); s.flow.vIn = float(U * sa);
+    s.flow.wallModel = true;
+    // Body frame: s along the plate from its nose, n across it.
+    auto along  = [&](double x, double y) { return (x - xle) * ca + (y - y0) * sa; };
+    auto across = [&](double x, double y) { return -(x - xle) * sa + (y - y0) * ca; };
+    uploadSdf(ctx, s, [&](double x, double y, double) {
+        const double a = along(x, y) - half, n = across(x, y);
+        return a >= 0 ? std::abs(n) - half : std::hypot(a, n) - half;
+    });
+    const uint32_t steps = uint32_t(4 * g.nx / U);
+    for (uint32_t done = 0; done < steps; done += 500)
+        ctx.submitNow([&](VkCommandBuffer cmd) { s.recordSteps(cmd, 500, false, false, 0); });
+    std::vector<float> f;
+    s.probe(f);
+    auto uAt = [&](double sx, double n) {                  // velocity along the plate, bilinear
+        const double x = xle + sx * ca - n * sa, y = y0 + sx * sa + n * ca;
+        const uint32_t i = uint32_t(x), j = uint32_t(y);
+        const double a = x - i, b = y - j;
+        double u = 0;
+        for (int k = 0; k < 4; ++k) {
+            const size_t c = (size_t(j + (k >> 1)) * g.nx + i + (k & 1)) * 4;
+            u += ((k & 1) ? a : 1 - a) * ((k >> 1) ? b : 1 - b) * (f[c + 1] * ca + f[c + 2] * sa);
+        }
+        return u;
+    };
+    PlateResult r;
+    for (int side = 0; side < 2; ++side) {
+        const double sg = side ? -1 : 1;
+        std::vector<double> xs, th;
+        for (double sx = 0.3 * length; sx <= 0.9 * length; sx += 1) {
+            const double ue = uAt(sx, sg * (half + 25));
+            double theta = 0;                              // from the first whole cell outside the wall
+            for (double n = 0.05; n < 25; n += 0.1) {
+                const double u = std::min(uAt(sx, sg * (half + std::max(n, 1.0))) / ue, 1.0);
+                theta += u * (1 - u) * 0.1;
+            }
+            xs.push_back(sx); th.push_back(theta);
+        }
+        r.cf[side] = 2 * fitSlope(xs, th);
+        const double lt = std::log10(th[th.size() / 2] * rePerCell);
+        r.reTheta[side] = th[th.size() / 2] * rePerCell;
+        r.cfRef[side] = 1 / (17.08 * lt * lt + 25.11 * lt + 6.012);
+    }
+    s.destroy();
+    return r;
+}
+
+void plateSuite(gpu::Context& ctx, Precision prec, float length, bool& ok) {
+    const double rePerCell = 6e6 / 256;          // as the airfoil at Re 6e6, 256 cells per chord
+    std::printf("\n  WALL MODEL on a turbulent flat plate, %.0f cells long, Re %.3g: skin friction over the\n"
+                "  Karman-Schoenherr value at the same Re_theta, by slope of the plate against the lattice.\n"
+                "  Four positions between the rows of cells, both sides. Judged: the mean of the slopes > 0.\n",
+                length, rePerCell * length);
+    std::printf("    slope   mean    min    max   Re_theta\n");
+    double all = 0;
+    for (const double slope : {0.0, 0.05, 0.1, 0.25, 0.5}) {
+        double sum = 0, lo = 1e30, hi = -1e30, re = 0;
+        for (const double offset : {0.0, 0.25, 0.5, 0.75}) {
+            const PlateResult r = turbulentPlate(ctx, prec, length, slope, offset, rePerCell);
+            for (int k = 0; k < 2; ++k) {
+                const double q = r.cf[k] / r.cfRef[k];
+                sum += q / 8; re += r.reTheta[k] / 8; lo = std::min(lo, q); hi = std::max(hi, q);
+            }
+        }
+        if (slope > 0) all += sum / 4;
+        std::printf("    %5.2f  %5.2f  %5.2f  %5.2f   %8.0f\n", slope, sum, lo, hi, re);
+    }
+    const bool pass = std::abs(all - 1) < 0.3;
+    ok = ok && pass;
+    std::printf("    mean of the slopes > 0: %.2f   %s\n", all, pass ? "PASS" : "FAIL");
+}
+
 // Laminar flows with exact solutions. These test the physics model, so they
 // run in FP32; the effect of 16-bit storage is reported separately.
 void laminarSuite(gpu::Context& ctx, Precision prec, bool& ok) {
@@ -1028,7 +1127,9 @@ void stabilitySuite(gpu::Context& ctx, Precision prec, bool& ok) {
             ctx.submitNow([&](VkCommandBuffer cmd) { s.reset(cmd); });
             float worst = 0; double cd = 0; uint64_t blew = 0;
             while (s.t < (g.gas ? steps / 2 : steps) && !blew) {
-                ctx.submitNow([&](VkCommandBuffer cmd) { s.recordSteps(cmd, 500, true, true); s.recordStats(cmd); });
+                // 100 steps per submission: 500 compressible ones exceed the 2 s Windows allows a GPU job.
+                for (int k = 0; k < 4; ++k) ctx.submitNow([&](VkCommandBuffer cmd) { s.recordSteps(cmd, 100, false, false); });
+                ctx.submitNow([&](VkCommandBuffer cmd) { s.recordSteps(cmd, 100, true, true); s.recordStats(cmd); });
                 const Stats st = s.stats();
                 const auto f = s.forces();
                 cd = f[0] / (0.5 * u * u * std::max(geo.frontalCells(), 1.0));
@@ -1299,9 +1400,9 @@ int runValidation(gpu::Context& ctx, Precision prec, const std::string& suite, f
     const bool doBluff     = suite == "standard" || suite == "bluff" || suite == "all";
     const bool doTurbulent = suite == "turbulent" || suite == "all";
     // An unknown name would otherwise run nothing and report success.
-    const char* known[] = {"standard", "laminar", "refine", "bluff", "turbulent", "stability", "airfoil", "car", "gas", "gasbodies", "all"};
+    const char* known[] = {"standard", "laminar", "refine", "bluff", "turbulent", "plate", "stability", "airfoil", "car", "gas", "gasbodies", "all"};
     if (std::none_of(std::begin(known), std::end(known), [&](const char* k) { return suite == k; })) {
-        std::fprintf(stderr, "unknown validation suite '%s' (standard, laminar, refine, bluff, turbulent, stability, "
+        std::fprintf(stderr, "unknown validation suite '%s' (standard, laminar, refine, bluff, turbulent, plate, stability, "
                              "airfoil, car, gas, gasbodies, all)\n", suite.c_str());
         return 2;
     }
@@ -1312,6 +1413,7 @@ int runValidation(gpu::Context& ctx, Precision prec, const std::string& suite, f
     if (suite == "gas" || suite == "standard" || suite == "all") gasSuite(ctx, ok);
     if (suite == "gasbodies" || suite == "all") gasBodies(ctx, ok, diameter > 0 && suite == "gasbodies" ? diameter : 48.f);
     if (suite == "stability" || suite == "all") stabilitySuite(ctx, prec, ok);
+    if (suite == "plate" || suite == "all") plateSuite(ctx, prec, diameter > 0 && suite == "plate" ? diameter : 300.f, ok);
     if (suite == "airfoil") airfoilSuite(ctx, prec, diameter > 0 ? diameter : 128.f, ok);
     if (suite == "car") carSuite(ctx, prec, mesh, diameter > 0 ? diameter : 280.f, speed, ok);
     if (doBluff) {
@@ -1333,7 +1435,7 @@ int runValidation(gpu::Context& ctx, Precision prec, const std::string& suite, f
             char label[16]; std::snprintf(label, sizeof label, "%.0f", c.re);
             row(label, cylinder(ctx, prec, c.re, c.cd, c.lr, c.st), ok, 0.08, 0.06, 0.12);
         }
-        std::printf("\n  SPHERE, D = 40 cells, 480 x %u x %u, blockage %.2f%%\n", 240 * k, 240 * k, 2.18 / (k * k));
+        std::printf("\n  SPHERE, D = 40 cells, %u x %u x %u, blockage %.2f%%\n", 480 * k, 240 * k, 240 * k, 2.18 / (k * k));
         for (const double re : {10.0, 100.0, 300.0}) {
             char label[16]; std::snprintf(label, sizeof label, "%.0f", re);
             row(label, sphere(ctx, prec, re), ok, 0.08, 0.06, 0.12);
@@ -1351,8 +1453,8 @@ int runValidation(gpu::Context& ctx, Precision prec, const std::string& suite, f
         Turbulent t = cylinder3900(ctx, prec, diameter);
         // The recirculation length is reported, not asserted. It hinges on
         // where the separated shear layers turn turbulent (published
-        // simulations scatter from 1.0 to 1.7 D). Here it sits at 1.92-1.95 D
-        // for D = 40 and 56 alike, so it is not a resolution limit, and WALE
+        // simulations scatter from 1.0 to 1.7 D). Here it sits at 1.92-2.02 D
+        // for D = 40, 56 and 80 alike, so it is not a resolution limit, and WALE
         // in the wake (WT_SGS=wale) lengthens it to 2.04: not the wake's
         // subgrid viscosity either. Cause open; see docs/validation.md.
         const double lr = t.m.lr;

@@ -6,10 +6,10 @@
 
 LBM files come from WT_DUMP (see dumpPlane in src/validate.cpp). OF_PLANE_DIR is
 one time folder of a cuttingPlane `surfaces` function object in raw format
-(U_mid.raw, p_mid.raw). "mirror" flips the OpenFOAM Re 300 field in y: the wake may
+(U_mid.raw, p_mid.raw, and vorticity_mid.raw if there is one). "mirror" flips the OpenFOAM Re 300 field in y: the wake may
 tilt to either side. Both are interpolated onto the same grid.
 """
-import sys
+import os, sys
 import numpy as np
 import matplotlib
 matplotlib.use("Agg")
@@ -33,7 +33,9 @@ def lbm(path):
 def foam(d, box):
     U, p = np.loadtxt(d + "/U_mid.raw"), np.loadtxt(d + "/p_mid.raw")
     m = .15; k = (U[:, 0] > box[0]-m) & (U[:, 0] < box[1]+m) & (U[:, 1] > box[2]-m) & (U[:, 1] < box[3]+m)
-    g = LinearNDInterpolator(U[k, :2], np.c_[U[k, 3:5], 2*p[k, 3]])
+    v = [U[k, 3:5], 2*p[k, 3]]
+    if os.path.exists(d + "/vorticity_mid.raw"): v.append(np.loadtxt(d + "/vorticity_mid.raw")[k, 5])
+    g = LinearNDInterpolator(U[k, :2], np.column_stack(v))
     return lambda X, Y: g(np.stack([X, Y], -1))
 
 
@@ -51,7 +53,10 @@ def grid(box, n=900):
 
 
 def value(f, X, Y, h, kind, inside):
-    v = f(X, Y); v[inside] = np.nan if kind != "vorticity" else 0
+    v = f(X, Y)
+    if kind == "vorticity" and v.shape[-1] == 4:   # OpenFOAM's own: differences of its cell values look speckled
+        v[inside] = np.nan; return v[..., 3]
+    v[inside] = np.nan if kind != "vorticity" else 0
     if kind == "speed": return np.hypot(v[..., 0], v[..., 1])
     if kind == "cp": return v[..., 2]
     w = np.gradient(v[..., 1], h, axis=1) - np.gradient(v[..., 0], h, axis=0)
