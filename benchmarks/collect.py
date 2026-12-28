@@ -49,8 +49,12 @@ def spectral_st(t, x):
         xs.append(x[j] + f * (x[j + 1] - x[j]))
     m = sum(xs) / n
     best, bp = 0.0, -1.0
-    for k in range(2, 400):
-        f = k * 0.25 / T
+    # Quarter steps of the resolution 1/T, then ten finer steps on either side of the peak.
+    grid = [k * 0.25 / T for k in range(2, 400)] + [None] * 21
+    for k, f in enumerate(grid):
+        if f is None:
+            if k == 398: coarse = best
+            f = coarse + (k - 408) * 0.025 / T
         re_ = im = 0.0
         for i, v in enumerate(xs):
             w = 0.5 - 0.5 * math.cos(2 * math.pi * i / (n - 1))

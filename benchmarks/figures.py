@@ -23,11 +23,11 @@ plt.rcParams.update({
 })
 
 
-def load(path):
+def load(path, name="case"):
     runs = defaultdict(list)
     for r in csv.DictReader(open(path)):
-        if r["solver"] == "solver": continue
-        runs[r["case"]].append({k: float(v) for k, v in r.items() if k not in ("solver", "case")})
+        if r.get("solver") == "solver": continue
+        runs[r[name]].append({k: float(v) for k, v in r.items() if k not in ("solver", name)})
     for v in runs.values(): v.sort(key=lambda r: r["aoa"])
     return runs
 
@@ -54,64 +54,87 @@ def xfoil(path):
     return rows
 
 
-# ANSYS Fluent, Kurtulus (2022) Table 1, medium mesh, Re 1000, alpha 10 deg.
-FLUENT_RE1000 = (10.0, 0.418, 0.165)
+# ANSYS Fluent, Kurtulus (2022) Table 1, fine mesh, Re 1000, alpha 10 deg.
+FLUENT_RE1000 = (10.0, 0.4188, 0.1651)
+
+
+def cost(path, out):
+    """Wall time of both solvers per case (log scale), with the ratio written beside each pair."""
+    rows = list(csv.DictReader(open(path)))[::-1]
+    span = lambda s: f"{s / 3600:.1f} h" if s >= 3600 else f"{s / 60:.0f} min" if s >= 600 else f"{s:.0f} s"
+    fig, ax = plt.subplots(figsize=(6.6, 0.55 * len(rows) + 0.7))
+    for i, r in enumerate(rows):
+        t = float(r["lbm_s"]), float(r["openfoam_s"])
+        for v, dy, color, label in ((t[1], -0.19, OF, "OpenFOAM, 8 CPU cores"), (t[0], 0.19, LBM, "LBM (this solver), one GPU")):
+            ax.barh(i + dy, v - 1, 0.34, left=1, color=color, label=label if i == 0 else None)
+            ax.annotate(span(v), (v, i + dy), (3, 0), textcoords="offset points", va="center", fontsize=7.5, color="#52514e")
+        k = t[1] / t[0]
+        ax.annotate(f"{k:.0f}\u00d7 faster" if k >= 3 else f"{k:.1f}\u00d7 faster" if k > 1.5 else "similar", (1.02, i),
+                    xycoords=("axes fraction", "data"), va="center", fontsize=9, fontweight="bold" if k >= 3 else "normal")
+    ax.set_yticks(range(len(rows)), [r["case"].replace(" deg", "\u00b0").replace(", ", ",\n", 2).replace(",\n", ", ", 1) for r in rows])
+    ax.set_xscale("log"); ax.set_xlim(1, 1.2e5); ax.grid(axis="y", visible=False); ax.tick_params(axis="y", length=0)
+    ax.set_xlabel("wall time [s], logarithmic scale")
+    h, l = ax.get_legend_handles_labels()
+    ax.legend(h[::-1], l[::-1], loc="lower center", bbox_to_anchor=(0.4, 1.0), ncol=2)
+    fig.savefig(f"{out}/cost.pdf"); plt.close(fig)
 
 
 def main(results, ladson_path, cfl3d_path, out, xfoil_dir=None):
     os.makedirs(out, exist_ok=True)
     runs = load(results)
+    cost(os.path.join(os.path.dirname(results), "wall_times.csv"), out)
 
     # Re 1000: both solvers, same window
     fig, axs = plt.subplots(1, 2, figsize=(6.6, 2.6), gridspec_kw={"wspace": 0.3})
-    s = [("re1000_c128_fp32.txt", "LBM, 128 cells/chord", LBM, "s", "-"),
-         ("re1000_c256_fp32.txt", "LBM, 256 cells/chord", LBM, "o", "none"),
-         ("lam_medium", "OpenFOAM, 134k cells", OF, "^", "-"),
-         ("lamt_fine", "OpenFOAM, 512k cells", OF, "v", "none")]
-    s = [x for x in s if x[0] in runs]
-    # The finer grids, run at a few angles only: open markers in the same hue.
+    s = [("re1000_c512_fp32_2finer.txt", "LBM", LBM, "s", "-"), ("lam_medium", "OpenFOAM", OF, "^", "-")]
+    runs["lam_medium"] = sorted(runs["lams_medium"] + runs["lam_medium"], key=lambda p: p["aoa"])  # steady up to 6 deg
+    pub = load(os.path.join(os.path.dirname(results), "published_re1000.csv"), "source")
     for ax, key, yl in ((axs[0], "cl", "$C_L$"), (axs[1], "cd", "$C_D$")):
         for case, label, color, marker, ls in s:
             r = runs[case]
-            ax.plot([p["aoa"] for p in r], [p[key] for p in r], color=color, marker=marker, ls=ls, label=label,
-                    **({"mfc": "none", "ms": 7} if ls == "none" else {}))
+            ax.plot([p["aoa"] for p in r], [p[key] for p in r], color=color, marker=marker, ls=ls, label=label)
+        for case, label, marker in (("kurtulus2015", "Kurtulus (2015), ANSYS Fluent", "o"), ("diilio2018", "Di Ilio et al. (2018), hybrid LBM", "x")):
+            r = [p for p in pub[case] if p["aoa"] % 2 == 0]
+            ax.plot([p["aoa"] for p in r], [p[key] for p in r], ls="none", marker=marker, mfc="none", mec=REF, ms=5, label=label, zorder=5)
         # No XFOIL here: at Re 1000 its answer depends on the starting angle (paper, Section 9.2).
         k = 1 if key == "cl" else 2
         ax.plot([FLUENT_RE1000[0]], [FLUENT_RE1000[k]], ls="none", marker="D", mfc="white", mec=REF, ms=5,
-                label="ANSYS Fluent (Kurtulus 2022)")
+                label="Kurtulus (2022), ANSYS Fluent")
         ax.set_xlabel(r"angle of attack $\alpha$ [deg]"); ax.set_ylabel(yl)
     axs[0].legend(loc="upper center", bbox_to_anchor=(1.1, -0.2), ncol=3)
     fig.savefig(f"{out}/polar_re1000.pdf"); plt.close(fig)
 
-    # Re 6e6: Ladson tripped, OpenFOAM SST, LBM LES
+    # Re 6e6: Ladson tripped, CFL3D, XFOIL, OpenFOAM SST and the LBM, first with the
+    # wall model, then without it in a figure of its own.
     lad = [r for r in ladson(ladson_path) if r[0] > -1]
     cfl = [tuple(map(float, l.split())) for l in open(cfl3d_path) if l[:1].isdigit()]
-    fig, axs = plt.subplots(1, 2, figsize=(6.6, 2.6), gridspec_kw={"wspace": 0.3})
-    for ax, k, yl in ((axs[0], 1, "$C_L$"), (axs[1], 2, "$C_D$")):
-        ax.plot([r[0] for r in lad], [r[k] for r in lad], ls="none", marker="o", mfc="white",
-                mec=REF, mew=1.0, ms=5, label="Ladson (1988), experiment")
-        ax.plot([r[0] for r in cfl], [r[k] for r in cfl], ls="none", marker="x", color=REF, ms=5,
-                label=r"CFL3D SST, 897$\times$257 (NASA TMR)")
-        xf = xfoil(xfoil_dir and f"{xfoil_dir}/polar_0.05.txt")
-        if xf:
-            ax.plot([r[0] for r in xf], [r[k] for r in xf], ls=":", color=REF, lw=1.0,
-                    label="XFOIL, transition at 5% chord")
-        for case, label, color, marker in (("sst_449u", "OpenFOAM, k-$\\omega$ SST", OF, "^"),
-                                           ("re6e6_wm_2d_c256.txt", "LBM, LES + wall model, 2D, 256 cells/chord", WM, "D"),
-                                           ("re6e6_3d_c128.txt", "LBM, LES, 3D, 128 cells/chord", LBM, "s"),
-                                           ("re6e6_2d_c256.txt", "LBM, LES, 2D, 256 cells/chord", LBM, "o")):
-            if case not in runs: continue
-            r = runs[case]
-            ls = "--" if case == "re6e6_2d_c256.txt" and "re6e6_3d_c128.txt" in runs else "-"
-            ax.plot([p["aoa"] for p in r], [p["cl" if k == 1 else "cd"] for p in r], color=color,
-                    marker=marker, ls=ls, label=label)
-        other = [p for c, r in runs.items() if c.startswith("re6e6_wm_2d_c256_dy") for p in r]
-        ax.plot([p["aoa"] for p in other], [p["cl" if k == 1 else "cd"] for p in other], color=WM, marker="D",
-                mfc="white", ls="none", label="LBM, wall model, other grid positions")
-        ax.set_xlabel(r"angle of attack $\alpha$ [deg]"); ax.set_ylabel(yl)
-    axs[1].set_yscale("log")
-    axs[0].legend(loc="upper center", bbox_to_anchor=(1.1, -0.2), ncol=2)
-    fig.savefig(f"{out}/polar_re6e6.pdf"); plt.close(fig)
+    xf = xfoil(xfoil_dir and f"{xfoil_dir}/polar_0.05.txt")
+
+    def polar6e6(name, solvers, full):
+        fig, axs = plt.subplots(1, 2, figsize=(6.6, 2.6), gridspec_kw={"wspace": 0.3})
+        for ax, k, yl in ((axs[0], 1, "$C_L$"), (axs[1], 2, "$C_D$")):
+            ax.plot([r[0] for r in lad], [r[k] for r in lad], ls="none", marker="o", mfc="white",
+                    mec=REF, mew=1.0, ms=5, label="Ladson (1988), experiment")
+            if full:
+                ax.plot([r[0] for r in cfl], [r[k] for r in cfl], ls="none", marker="x", color=REF, ms=5,
+                        label=r"CFL3D SST, 897$\times$257 (NASA TMR)")
+                if xf:
+                    ax.plot([r[0] for r in xf], [r[k] for r in xf], ls=":", color=REF, lw=1.0,
+                            label="XFOIL, transition at 5% chord")
+            for case, label, color, marker, ls in solvers:
+                r = runs[case]
+                ax.plot([p["aoa"] for p in r], [p["cl" if k == 1 else "cd"] for p in r], color=color,
+                        marker=marker, ls=ls, mfc="white" if ls == "--" else color, label=label)
+            ax.set_xlabel(r"angle of attack $\alpha$ [deg]"); ax.set_ylabel(yl)
+        axs[1].set_yscale("log")
+        axs[0].legend(loc="upper center", bbox_to_anchor=(1.1, -0.2), ncol=2)
+        fig.savefig(f"{out}/{name}.pdf"); plt.close(fig)
+
+    sst = ("sst_449u", "OpenFOAM, k-$\\omega$ SST", OF, "^", "-")
+    polar6e6("polar_re6e6", (sst, ("re6e6_wm_2d_c256_1finer.txt", "LBM, 256 cells per chord", LBM, "s", "-"),
+                             ("re6e6_wm_2d_c512_2finer.txt", "LBM, 512 cells per chord", LBM, "D", "--")), True)
+    polar6e6("polar_re6e6_nowall", (sst, ("re6e6_2d_c256.txt", "LBM, no wall model, 2D, 256 cells per chord", WM, "o", "--"),
+                                    ("re6e6_3d_c128.txt", "LBM, no wall model, 3D, 128 cells per chord", WM, "s", "-")), False)
 
     # Convergence at 4 deg: C_L and C_D against resolution, as the deviation from
     # OpenFOAM's finest mesh. FP32 and FP16C storage share the LBM hue.
@@ -121,6 +144,8 @@ def main(results, ladson_path, cfl3d_path, out, xfoil_dir=None):
                 [(c, f"re1000_c{c}_fp32.txt") for c in (48, 64, 96, 128, 256)]),
                ("LBM, 16-bit storage (FP16C)", LBM, "s", "--",
                 [(c, f"re1000_c{c}_fp16c.txt") for c in (64, 128, 256)]),
+               ("LBM, nested grids (FP32)", WM, "D", "-",
+                [(c, f"re1000_c{c}_fp32_2finer.txt") for c in (128, 256, 512)] + [(1024, "re1000_c1024_fp32_3finer.txt")]),
                ("OpenFOAM, steady", OF, "^", "-", [(100, "lams_coarse"), (200, "lams_medium"), (400, "lams_fine")]))
     for ax, key, yl in ((axs[0], "cl", r"$C_L$ deviation [%]"), (axs[1], "cd", r"$C_D$ deviation [%]")):
         ax.axhline(0, color=REF, lw=0.8)
@@ -128,10 +153,10 @@ def main(results, ladson_path, cfl3d_path, out, xfoil_dir=None):
             pts = [(n, p) for n, c in cases if c in runs for p in runs[c] if p["aoa"] == 4]
             ax.plot([n for n, _ in pts], [100 * (p[key] / ref[key] - 1) for _, p in pts], color=color,
                     marker=marker, ls=ls, label=label, mfc="white" if ls == "--" else color)
-        ax.set_xscale("log"); ax.set_xticks([50, 100, 200, 400], ["50", "100", "200", "400"]); ax.minorticks_off()
+        ax.set_xscale("log"); ax.set_xticks([50, 100, 200, 400, 800], ["50", "100", "200", "400", "800"]); ax.minorticks_off()
         ax.set_xlabel("cells per chord, or points per surface"); ax.set_ylabel(yl)
     axs[1].set_ylim(-3, 3)
-    axs[0].legend(loc="upper center", bbox_to_anchor=(1.15, -0.22), ncol=3)
+    axs[0].legend(loc="upper center", bbox_to_anchor=(1.15, -0.22), ncol=2)
     fig.savefig(f"{out}/convergence_re1000.pdf"); plt.close(fig)
 
 

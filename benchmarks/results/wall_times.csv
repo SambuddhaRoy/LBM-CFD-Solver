@@ -1,0 +1,7 @@
+case,lbm_s,openfoam_s,note
+"Sphere, Re 300, vortex shedding (3D)",321,23836,"FP32, 84 D/U; OpenFOAM without meshing"
+"Airfoil, Re 1000, 14 deg, shedding, fine grids",164,3090,"512 cells per chord, two nested grids; 268k cells"
+"Airfoil, Re 1000, 16 deg, shedding, coarse grids",27,295,"256 cells per chord, two nested grids; 72k cells"
+"Sphere, Re 100, steady (3D)",231,411,"FP32; OpenFOAM without meshing (587 s with)"
+"Airfoil, Re 1000, 4 deg, steady",10.6,10,"256 cells per chord, two nested grids; OpenFOAM with meshing"
+"Airfoil, Re 6 million, 10 deg, attached",39.4,51.1,"512 cells per chord, two nested grids, wall model; OpenFOAM k-omega SST without meshing"

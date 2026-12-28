@@ -48,18 +48,18 @@ integrated GPU the self-test passes. Reports from other systems are welcome.
 ## How far can you trust the numbers?
 
 We compared the solver with experiments and with established codes. OpenFOAM ran
-on the 8-core CPU of the same computer. The wall model has one
-constant, set on a turbulent flat plate. Its equations were developed with the Re 6 million
-wing in view, so that row is not a fully independent test.
+on the 8-core CPU of the same computer. The wall model was
+developed and calibrated on a turbulent flat plate and on the Re 6 million wing, so that row is not
+an independent test.
 
 | Flow | Accuracy | Time per case |
 |---|---|---|
 | Cylinder and sphere, Re 10 to 300, large tunnel | drag within 1.2% of published values, shedding frequency within 1% | 15 to 100 s |
-| NACA 0012 wing shedding vortices, Re 1000 | lift and drag within 5% of OpenFOAM | 144 s, OpenFOAM 20 to 32 min |
+| NACA 0012 wing shedding vortices, Re 1000 | lift and drag within 2.3% of OpenFOAM, shedding frequency within 1.1% | 164 s, OpenFOAM 52 min |
 | Sphere shedding vortices, Re 300, FP32 storage | drag within 0.2% of OpenFOAM | 321 s, OpenFOAM 6.6 h |
-| Steady NACA 0012 wing, Re 1000 | within 1% of OpenFOAM | 7 min, OpenFOAM 8 s |
+| Steady NACA 0012 wing, Re 1000 | within 1% of a fine OpenFOAM mesh | 11 s, OpenFOAM 10 s with meshing |
 | Turbulent cylinder wake, Re 3900 | drag within 3% and base pressure within 8% of experiment, but the wake bubble is 27 to 40% too long | 16 min |
-| NACA 0012 wing, Re 6 million, wall model on | lift within 9% of experiment from 2 to 17 degrees; drag right at 0 degrees, but **19 to 55% high from 6 degrees up**; stall comes out too weak | 2 to 3 min per angle |
+| NACA 0012 wing, Re 6 million, wall model on, 512 cells along the wing | up to 14 degrees, lift within 8% and drag within 14% of OpenFOAM, but both still change with the grid; **stall is not reliable** | 39 to 61 s, OpenFOAM 18 to 70 s |
 | Shock waves: wedges at Mach 2 to 4 | shock angle within 0.25 degrees, pressure within 2% of theory | seconds |
 | Sphere, Mach 1.5 to 3 | drag within 4% of published values | 30 s |
 | NACA 0012 wing, Mach 1.2 | lift within 4% and drag within 3% of published inviscid results | 30 s |
@@ -70,9 +70,8 @@ In short:
 - **Good for** unsteady flow at low and moderate Reynolds number, wakes, shock
   waves, and comparing shapes.
 - **Not good for** absolute drag of streamlined bodies at full scale, such as a
-  real wing or car. The layer of air near the surface is far thinner than a
-  cell there.
-- **Steady 2D flow** is quicker in a conventional solver.
+  real wing or car, on the grids the app uses by default. The layer of air near the surface is far
+  thinner than a cell there, and a wing needs at least 256 cells along its chord.
 
 The app warns you when the grid is too coarse or the tunnel too tight. The full
 results, including the failures, are in [docs/validation.md](docs/validation.md).
@@ -80,6 +79,12 @@ results, including the failures, are in [docs/validation.md](docs/validation.md)
 ![Lift and drag of the NACA 0012 at Re 1000 from this solver, OpenFOAM and ANSYS Fluent](docs/figures/polar_re1000.png)
 
 ## Speed
+
+![Wall time of this solver and OpenFOAM for six cases](docs/figures/cost.png)
+
+This solver ran on the RTX 5070 Ti and OpenFOAM on the 8 cores of a Ryzen 7 9700X in the same
+computer. The gain is large for flows that shed vortices, 9 to 74 times. For steady flows it is small or
+none, because OpenFOAM can jump straight to the steady result.
 
 Million cell updates per second (MLUPS) at 256 x 256 x 256 cells on an RTX
 5070 Ti, run alternately with [FluidX3D](https://github.com/ProjectPhysX/FluidX3D),
