@@ -176,8 +176,9 @@ float postPop(uint q, const Collision k) {
                    + 4.5*k.keep*h2 + 13.5*dot(hp, k.tp) + 4.5*dot(hm, k.tm));
 }
 
-uint leakIndex(uint n) { return 8u * pc.Ny * pc.Nz + n; }
-float leakAt(uint n) { const uint i = leakIndex(n); return plane[i / 4u][i % 4u]; }
+float wmAt(uint k, uint n) { const uint i = wmIndex(k, n); return plane[i / 4u][i % 4u]; }
+void wmPut(uint k, uint n, float v) { const uint i = wmIndex(k, n); plane[i / 4u][i % 4u] = v; }
+float leakAt(uint n) { return wmAt(0u, n); }
 
 // The correction averaged with that of the wall cells around. What one cell
 // gives another takes, so smoothing neither makes nor loses mass.
@@ -326,7 +327,15 @@ void cell(uvec3 p, inout vec3 force) {
     if (pc.wallModel != 0u && !face && !road && solid == 0u && (fl & FLAG_NEAR) != 0u) {
         const mat3 g = velocityGradient(b);
         const vec3 w = vec3(g[1][2] - g[2][1], g[2][0] - g[0][2], g[0][1] - g[1][0]);
-        const float l = min(0.41 * float(sdf[b.n]), pc.mixLength);
+        // Outer length of the wall cell below, handed up cell by cell.
+        uint low = b.n; float sl = float(sdf[b.n]);
+        [[unroll]] for (uint q = 1u; q < 19u; ++q) {
+            const uint i = nb(b, q);
+            if ((uint(flags[i]) & (FLAG_SOLID | FLAG_NEAR)) == FLAG_NEAR && float(sdf[i]) < sl) { sl = float(sdf[i]); low = i; }
+        }
+        const float lo = wmAt(2u, low);
+        wmPut(2u, b.n, lo);
+        const float l = min(0.41 * float(sdf[b.n]), lo);
         tau = max(tau, pc.tau0 + 3.0 * l * l * length(w));
     }
     // Wall-modelled cell: its log-layer viscosity is what the slip assumes.
@@ -365,8 +374,8 @@ void cell(uvec3 p, inout vec3 force) {
     else             storePairs(b, k, solid, road, force);
     if (slides) {
         // A small gain: the instantaneous flux also carries sound waves.
-        const uint i = leakIndex(b.n);
-        plane[i / 4u][i % 4u] = leakSmooth(ivec3(p), wallLeak) - 0.02 * exNet;
+        wmPut(0u, b.n, leakSmooth(ivec3(p), wallLeak) - 0.02 * exNet);
+        wmPut(1u, b.n, runNew); wmPut(2u, b.n, lmaxNew); wmPut(3u, b.n, rhoNew);
     }
     writeField(b.n, p, fl, k.rhom1, u);
 }

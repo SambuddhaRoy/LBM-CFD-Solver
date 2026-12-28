@@ -413,10 +413,11 @@ Turbulent cylinder3900(gpu::Context& ctx, Precision prec, float D) {
 //   WT_FLOW  auto (default), laminar or les
 //   WT_BOX   tunnel length,height in chords (default 24,20)
 //   WT_UP    inlet to quarter chord in chords (default 8)
-//   WT_VORTEX 1: far-field vortex correction (default: on with the wall model)
+//   WT_VORTEX 0: no far-field vortex correction
 //   WT_U     inlet speed in lattice units (default 0.06, Mach 0.10)
 //   WT_DY    height of the chord line above ny/2 in cells (default 0.3; -0.5 is symmetric)
 //   WT_DUMP  PREFIX: write the final flow field near the airfoil to PREFIX_AOA.bin
+//   WT_HIST  PREFIX: write time in c/U, C_L and C_D over the averaging window to PREFIX_AOA.txt
 //   WT_WALL  1: law-of-the-wall model at the airfoil (FlowParams::wallModel)
 //   WT_SGS   wale: WALE instead of Smagorinsky (also for --validate turbulent)
 //   WT_MACH  compressible solver at this Mach number
@@ -485,8 +486,7 @@ void airfoilSuite(gpu::Context& ctx, Precision prec, float chord, bool& ok) {
         b.center = {(env("WT_UP").empty() ? 8.f : float(std::atof(env("WT_UP").c_str()))) * chord, 0.5f * float(g.ny) + dy, 0.f};
         b.length = chord;
         b.pitch = float(a);
-        // Off without the wall model: the Re 1000 runs are compared with OpenFOAM in the same box.
-        const bool vortex = env("WT_VORTEX").empty() ? s.flow.wallModel : env("WT_VORTEX") == "1";
+        const bool vortex = env("WT_VORTEX") != "0" && !g.gas;
         s.flow.vortexX = b.center.x; s.flow.vortexY = b.center.y; s.flow.circulation = 0.f;
         refine(geo, s, b);
         geo.apply(s, b);
@@ -502,6 +502,14 @@ void airfoilSuite(gpu::Context& ctx, Precision prec, float chord, bool& ok) {
         std::printf("  POLAR %5.1f  %7.4f  %7.4f  %7.4f  %5.3f  %8.1f  %7.0f\n", a, cl / q, h.meanDrag() / q,
                     rms / q, h.frequency() * chord / U, sec, double(s.updatesPerStep()) * double(s.t) / sec / 1e6);
         std::fflush(stdout);
+        if (!env("WT_HIST").empty()) {
+            char name[32]; std::snprintf(name, sizeof name, "_%04.1f.txt", a);
+            if (FILE* f = std::fopen((env("WT_HIST") + name).c_str(), "w")) {
+                for (size_t i = 0; i < h.t.size(); ++i)
+                    std::fprintf(f, "%.4f %.5f %.5f\n", h.t[i] * U / chord, h.lift[i] / q, h.drag[i] / q);
+                std::fclose(f);
+            }
+        }
         if (!env("WT_DUMP").empty()) {
             char name[32]; std::snprintf(name, sizeof name, "_%04.1f.bin", a);
             dumpPlane(ctx, s, env("WT_DUMP") + name, b, U, 1.0, 2.5, 1.0, 0);
@@ -1119,7 +1127,9 @@ void stabilitySuite(gpu::Context& ctx, Precision prec, bool& ok) {
             ctx.submitNow([&](VkCommandBuffer cmd) { s.reset(cmd); });
             float worst = 0; double cd = 0; uint64_t blew = 0;
             while (s.t < (g.gas ? steps / 2 : steps) && !blew) {
-                ctx.submitNow([&](VkCommandBuffer cmd) { s.recordSteps(cmd, 500, true, true); s.recordStats(cmd); });
+                // 100 steps per submission: 500 compressible ones exceed the 2 s Windows allows a GPU job.
+                for (int k = 0; k < 4; ++k) ctx.submitNow([&](VkCommandBuffer cmd) { s.recordSteps(cmd, 100, false, false); });
+                ctx.submitNow([&](VkCommandBuffer cmd) { s.recordSteps(cmd, 100, true, true); s.recordStats(cmd); });
                 const Stats st = s.stats();
                 const auto f = s.forces();
                 cd = f[0] / (0.5 * u * u * std::max(geo.frontalCells(), 1.0));

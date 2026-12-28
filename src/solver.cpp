@@ -407,12 +407,12 @@ void Solver::prolongChild(VkCommandBuffer cmd, uint32_t half) {
     gpu::Context::computeBarrier(cmd);
 }
 
-// Room for the wall model's mass correction, one float per cell behind the
+// Room for the wall model's store (wmIndex in stream.glsl), four floats per cell behind the
 // outlet planes. Made when the model is first used; the old buffer may still be
 // in flight, so it lives as long as the solver.
 void Solver::growPlane(VkCommandBuffer cmd) {
     planeOld_ = plane_;
-    plane_ = ctx_->createBuffer(planeOld_.size + (cells() + 3) / 4 * 16, 0, gpu::Mem::Device);
+    plane_ = ctx_->createBuffer(planeOld_.size + (cells() + 3) / 4 * 64, 0, gpu::Mem::Device);
     const VkBufferCopy all{0, 0, planeOld_.size};
     vkCmdCopyBuffer(cmd, planeOld_.buf, plane_.buf, 1, &all);
     vkCmdFillBuffer(cmd, plane_.buf, planeOld_.size, VK_WHOLE_SIZE, 0);
@@ -462,7 +462,7 @@ void Solver::reset(VkCommandBuffer cmd) {
     ctx_->bind(cmd, init_, b, &p, sizeof p);
     gpu::Context::dispatchThreads(cmd, cells());
     vkCmdFillBuffer(cmd, statPrev_.buf, 0, VK_WHOLE_SIZE, 0);
-    if (planeOld_.buf) vkCmdFillBuffer(cmd, plane_.buf, planeOld_.size, VK_WHOLE_SIZE, 0);   // wall model's mass correction
+    if (planeOld_.buf) vkCmdFillBuffer(cmd, plane_.buf, planeOld_.size, VK_WHOLE_SIZE, 0);   // wall model's store
     gpu::Context::computeBarrier(cmd);
     if (child_) {
         syncChild();

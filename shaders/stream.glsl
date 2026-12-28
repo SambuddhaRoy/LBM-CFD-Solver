@@ -114,6 +114,9 @@ void addPop(inout Moments m, uint q, float f) {
 //     separate from the nose at 10 deg.
 //   - Only links that slide are corrected and counted: air sealed inside a car
 //     model otherwise gained mass without end.
+//   - The thickness of the boundary layer must be the local one, and the rise of
+//     pressure along the wall must enter the profile (below). Without the first the
+//     nose of a wing drags too much; with only the first it does not stall.
 //   - Above the wall cells the flow needs a real mixing length (step.comp),
 //     and the profile must be the one that length gives. With the log law all
 //     the way out the friction rose with every refinement.
@@ -124,8 +127,8 @@ void addPop(inout Moments m, uint q, float f) {
 // dispatch), so wall-modelled runs are reproducible only to that level.
 const float KAPPA = 0.41, E_WALL = 9.8;   // log law u+ = ln(E y+) / kappa
 const float WM_PROBE = 2.0;               // sample distance along the normal, cells
-const float WM_REF = 1.4;                 // distance at which the slip is evaluated, cells; from
-                                          // the flat plate, --validate plate
+const float WM_REF = 1.2;                 // distance at which the slip is evaluated, cells: a
+                                          // compromise between --validate plate and the wing at Re 6e6
 
 // Spalding: y+ = u+ + (e^{k u+} - 1 - k u+ - (k u+)^2/2 - (k u+)^3/6) / E.
 float spalding(float up, out float dydu) {
@@ -176,18 +179,18 @@ float slipScale(const Nbr b, uint q) {
 // Velocity around cell c from the field of the fluid cells, filtered [1 2 1]
 // along each axis: that cancels the odd-even mode exactly, which the slip
 // would otherwise feed (see above).
-vec3 nearVelocity(ivec3 c) {
+vec4 nearVelocity(ivec3 c) {
     const ivec3 hi = ivec3(pc.Nx, pc.Ny, pc.Nz) - 1;
-    vec3 u = vec3(0.0);
+    vec4 u = vec4(0.0);
     float ws = 0.0;
     for (int k = 0; k < 27; ++k) {
         const ivec3 o = ivec3(k % 3, (k / 3) % 3, k / 9) - 1;
         const ivec3 q = clamp(c + o, ivec3(0), hi);
         const uint i = (uint(q.z) * pc.Ny + uint(q.y)) * pc.Nx + uint(q.x);
         const float w = float((2 - abs(o.x)) * (2 - abs(o.y)) * (2 - abs(o.z)));
-        if (!isSolid(i)) { u += w * vec3(field[i].yzw); ws += w; }
+        if (!isSolid(i)) { u += w * vec4(field[i].yzwx); ws += w; }
     }
-    return ws > 0.0 ? u / ws : vec3(0.0);
+    return ws > 0.0 ? u / ws : vec4(0.0);
 }
 
 // Signed distance between cells, trilinear.
@@ -204,6 +207,20 @@ float sdfAt(vec3 x) {
     return s;
 }
 
+// Per-cell store of the wall model behind the outlet planes, one float a cell:
+// k = 0 mass correction, 1 run of the boundary layer, 2 its outer mixing length,
+// 3 density - 1 above the wall, averaged over time.
+uint wmIndex(uint k, uint n) { return 8u * pc.Ny * pc.Nz + k * ((cellCount() + 3u) / 4u * 4u) + n; }
+// ponytail: 16 bytes for every cell though only those near the body use them; an
+// index list of near cells would save it if memory ever runs short.
+float wmAt(uint k, uint n);      // defined where the buffer is bound
+float runNew = 0.0, lmaxNew = 0.0, rhoNew = 0.0;
+// Speed gained from the wall to y because the stress grows as u_tau^2 + b y:
+// du/dy = sqrt(u_tau^2 + b y) / (kappa y), less the part without b.
+float presRise(float ut, float by) {
+    const float r = sqrt(1.0 + by / max(ut * ut, 1e-12));
+    return 2.0 * ut / KAPPA * (r - 1.0 - log(0.5 * (r + 1.0)));
+}
 void wallModel(const Nbr b, uint links, inout Moments m, inout vec3 fin) {
     if (links == 0u) return;
     const float y = WM_REF;
@@ -217,7 +234,8 @@ void wallModel(const Nbr b, uint links, inout Moments m, inout vec3 fin) {
     if (dot(nrm, nrm) < 1e-12) return;
     nrm = normalize(nrm);
     const ivec3 cp = clamp(ivec3(round(vec3(coords(b.n)) + WM_PROBE * nrm)), ivec3(0), ivec3(pc.Nx, pc.Ny, pc.Nz) - 1);
-    const vec3 uo = nearVelocity(cp);
+    const vec4 near = nearVelocity(cp);
+    const vec3 uo = near.xyz;
     const float yo = float(sdf[(uint(cp.z) * pc.Ny + uint(cp.y)) * pc.Nx + uint(cp.x)]);
     // In a gap between two walls the sample lands near or inside the other one
     // and says nothing about this one: plain no-slip there, as in one-cell slots
@@ -245,15 +263,53 @@ void wallModel(const Nbr b, uint links, inout Moments m, inout vec3 fin) {
     const float kap = clamp((sdfAt(vec3(cp) + 1.5 * t) + sdfAt(vec3(cp) - 1.5 * t) - 2.0 * yo) / 2.25, -0.5, 0.5);
     U *= clamp(1.0 / (1.0 - kap * max(yo - y, 0.0)), 0.5, 2.5);
     const float nu0 = (pc.tau0 - 0.5) / 3.0;
-    // Law of the wall up to y_l, where kappa y reaches l_max; outerRise above it.
-    const float lmax = max(pc.mixLength, 0.1), yl = min(lmax / KAPPA, yo);
+    // Boundary layer of this cell. Its edge speed V follows from the pressure at
+    // the surface (Bernoulli), its thickness from the length of flat plate that
+    // would have grown the same layer, X = int V^4 ds / V^4 (Truckenbrodt), summed
+    // along the wall from the neighbours upstream. One thickness
+    // everywhere, that of a plate as long as the body, is tens of times too much at a
+    // wing's nose, and the drag at 10 deg was a fifth too high. Neighbours whose flow
+    // runs the other way are left out, so the sum starts afresh at a stagnation line.
+    const float rhoOld = wmAt(3u, b.n), uinf2 = dot(pc.uin.xyz, pc.uin.xyz);
+    rhoNew = mix(rhoOld, near.w, 0.002);
+    const float V = sqrt(clamp(uinf2 - 2.0 / 3.0 * rhoNew, U * U, 4.0 * U * U));
+    const float v2 = max(V * V / uinf2, 4e-4), v4 = v2 * v2;
+    float ys = 0.0, ws = 0.0, pn = 0.0, pd = 0.0;
+    {
+        const ivec3 p0 = ivec3(coords(b.n)), hi = ivec3(pc.Nx, pc.Ny, pc.Nz) - 1;
+        for (int k = 0; k < 27; ++k) {
+            const ivec3 o = ivec3(k % 3, (k / 3) % 3, k / 9) - 1;
+            const float ds = -dot(vec3(o), t);
+            if (abs(ds) < 0.3) continue;
+            const ivec3 q = clamp(p0 + o, ivec3(0), hi);
+            const uint i = (uint(q.z) * pc.Ny + uint(q.y)) * pc.Nx + uint(q.x);
+            if ((uint(flags[i]) & (FLAG_SOLID | FLAG_WALL)) != FLAG_WALL || dot(vec3(field[i].yzw), t) <= 0.0) continue;
+            const float w = ds * ds / dot(vec3(o), vec3(o));
+            pn += w * ds * (rhoOld - wmAt(3u, i)); pd += w * ds * ds;
+            if (ds > 0.0) { ys += w * (wmAt(1u, i) + v4 * ds); ws += w; }
+        }
+    }
+    runNew = ws > 0.0 ? ys / ws : 0.5 * v4;
+    // Where the pressure rises the stress grows away from the wall as u_tau^2 + b y,
+    // b = dp/ds less the part the slowing air carries itself. Averaged over some 500
+    // steps: taken raw, sound waves fed back through the slip and the run blew up.
+    const float dpds = pd > 0.0 ? max(pn / pd, 0.0) / 3.0 : 0.0;
+    float beta = 0.0;
+    // Law of the wall up to y_l, where kappa y reaches l_max; outerRise above it. The
+    // cap on l_max only matters where streamlines close, which would sum for ever.
+    const float lmax = clamp(0.0333 * pow(runNew / v4, 0.8) * pow(nu0 / V, 0.2), 0.01, 4.0 * pc.mixLength),
+                yl = min(lmax / KAPPA, yo);
     float utau = U / uPlusFromR(yo * U / nu0);
     [[unroll]] for (int k = 0; k < 3; ++k) {
-        const float Ul = max(U - utau * outerRise(yl, yo, lmax), 0.2 * U);
+        const float r = utau * uPlus(min(y, yl) * utau / nu0) / V;
+        beta = min(dpds * clamp(1.0 - r * r, 0.0, 1.0), 100.0 * utau * utau);
+        const float Ul = max(U - utau * outerRise(yl, yo, lmax) - presRise(utau, beta * yl), 0.1 * U);
         utau = Ul / uPlusFromR(yl * Ul / nu0);
     }
+    lmaxNew = lmax;
     const float ypc = y * utau / nu0;
-    const float uc = utau * (uPlus(min(y, yl) * utau / nu0) + outerRise(min(y, yl), y, lmax));
+    const float uc = utau * (uPlus(min(y, yl) * utau / nu0)
+                          + outerRise(min(y, yl), y, lmax)) + presRise(utau, beta * min(y, yl));
     const float damp = 1.0 - exp(-ypc / 26.0);
     const float nue = nu0 + KAPPA * utau * y * damp * damp;
     // Floored like the row above the road (step.comp): at tau ~ 1/2 the wall

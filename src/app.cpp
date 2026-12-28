@@ -1169,7 +1169,7 @@ void App::drawStats(float x, float width, float height) {
             : "Compressible: shocks and pressure drag\nare good, friction and separation at\nhigh Re are rough (no turbulence model)");
     else if (reSimulated_ > 2e4)
         ImGui::TextColored(warn, solver_.flow.wallModel
-            ? "High Re: wall model on. Wing lift is good\nup to about 12 deg; drag comes out far too\nlow below 128 cells along the chord"
+            ? "High Re: wall model on. Wing drag\nneeds 256 cells along the chord (Size and\nRefinement); do not trust the stall"
             : "High Re: boundary layers are\nunresolved (no wall model); trust\ntrends and wakes, not absolute C_D");
     if (road_) ImGui::TextColored(warn, "Road: gaps under the body thinner\nthan 4 cells (%s) are closed",
                                   formatSi(4.0 * dx_ / solver_.fineScale(), "m").c_str());
